@@ -1,0 +1,25 @@
+audio_vocab_size = 2049
+text_in_vocab_size = 4001
+text_out_vocab_size = 4000
+audio_codebooks = 32
+
+[transformer]
+d_model = 2048
+num_heads = 32
+num_layers = 48
+dim_feedforward = 8192
+causal = true
+norm_first = true
+bias_ff = false
+bias_attn = false
+context = 375
+max_period = 100000
+use_conv_block = false
+use_conv_bias = true
+gating = "silu"
+norm = "RmsNorm"
+positional_embedding = "Rope"
+conv_layout = false
+conv_kernel_size = 3
+kv_repeat = 1
+max_seq_len = 40960

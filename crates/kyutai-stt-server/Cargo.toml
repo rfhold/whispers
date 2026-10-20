@@ -1,0 +1,44 @@
+[package]
+name = "kyutai-stt-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["candle/cuda", "candle-nn/cuda", "moshi/cuda"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+candle = { package = "candle-core", version = "=0.9.1", default-features = false }
+candle-nn = { version = "=0.9.1", default-features = false }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+bytes = "1"
+http-body = "1"
+http-body-util = "0.1"
+h2 = "0.4"
+tower = { version = "0.5", features = ["util"] }
+moshi = { git = "https://github.com/kyutai-labs/moshi.git", rev = "e6a55d2722a65870ef52a6c9f6ecfc0e90f38362", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+sentencepiece = { version = "0.11.2", features = ["static"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tonic.workspace = true
+tonic-health = "=0.14.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+whispers-proto = { path = "../whispers-proto" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[dev-dependencies]
+prost.workspace = true

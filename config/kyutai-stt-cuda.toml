@@ -1,0 +1,7 @@
+listen = "0.0.0.0:50051"
+model_id = "kyutai-stt-2.6b-en"
+model_dir = "/models"
+device = "cuda:0"
+max_audio_seconds = 60
+request_timeout_seconds = 300
+startup_timeout_seconds = 300
