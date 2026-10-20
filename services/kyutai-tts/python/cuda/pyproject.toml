@@ -1,0 +1,32 @@
+[project]
+name = "kyutai-tts-inference-cuda"
+version = "0.1.0"
+license = "Apache-2.0"
+requires-python = "==3.11.*"
+dependencies = [
+  "moshi",
+  "sphn==0.2.1",
+  "torch==2.9.1+cu128",
+  "numpy==2.2.6",
+  "safetensors==0.6.2",
+  "huggingface-hub==0.35.3",
+  "einops==0.8.1",
+  "sentencepiece==0.2.1",
+  "tqdm==4.67.1",
+]
+
+[tool.uv]
+build-constraint-dependencies = ["setuptools==80.9.0", "maturin==1.9.6", "cmake==3.31.6"]
+config-settings-package = { sphn = { build-args = "--locked" } }
+override-dependencies = ["bitsandbytes; sys_platform == 'never'", "sounddevice; sys_platform == 'never'", "aiohttp; sys_platform == 'never'"]
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+moshi = { git = "https://github.com/kyutai-labs/moshi.git", rev = "e6a55d2722a65870ef52a6c9f6ecfc0e90f38362", subdirectory = "moshi" }
+torch = { index = "pytorch-cuda" }

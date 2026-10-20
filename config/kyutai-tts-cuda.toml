@@ -1,0 +1,12 @@
+listen = "0.0.0.0:50051"
+python = "/app/.venv/bin/python"
+worker = "/app/python/worker.py"
+model_dir = "/models"
+device = "cuda:0"
+default_voice = "expresso-happy"
+load_timeout_seconds = 600
+session_timeout_seconds = 300
+max_text_bytes = 5000
+max_audio_seconds = 120
+max_steps = 2000
+threads = 4
