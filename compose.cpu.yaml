@@ -1,0 +1,95 @@
+name: whispers-cpu
+
+x-hardened: &hardened
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - backend
+  stop_grace_period: 30s
+  restart: "no"
+
+services:
+  router:
+    <<: *hardened
+    build:
+      context: .
+      target: runtime
+      args:
+        REVISION: ${WHISPERS_REVISION:-unknown}
+    environment:
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: whispers
+    ports:
+      - "127.0.0.1:${WHISPERS_HOST_PORT:-50051}:50051"
+    volumes:
+      - type: bind
+        source: ./config/cpu.yaml
+        target: /etc/whispers/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 128
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "whispers-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  kyutai-stt:
+    <<: *hardened
+    image: kyutai-stt:latest
+    build:
+      context: .
+      dockerfile: docker/kyutai-stt/Dockerfile
+    volumes:
+      - type: bind
+        source: ./models/kyutai-stt
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 256
+    mem_limit: 24g
+    init: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "kyutai-stt-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 300s
+
+  kyutai-tts:
+    <<: *hardened
+    image: kyutai-tts:latest
+    build:
+      context: .
+      dockerfile: docker/kyutai-tts/Dockerfile
+    volumes:
+      - type: bind
+        source: ./models/kyutai-tts
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 128
+    mem_limit: 16g
+    cpus: 4
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    healthcheck:
+      test: ["CMD", "kyutai-tts-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 600s
+
+networks:
+  backend:
+    internal: true

@@ -1,0 +1,120 @@
+name: whispers-cuda
+
+x-hardened: &hardened
+  platform: linux/arm64
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - backend
+  stop_grace_period: 30s
+  restart: "no"
+
+services:
+  router:
+    <<: *hardened
+    build:
+      context: .
+      target: runtime
+      args:
+        REVISION: ${WHISPERS_REVISION:-unknown}
+    environment:
+      TOKIO_WORKER_THREADS: "2"
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: whispers
+    ports:
+      - "127.0.0.1:${WHISPERS_HOST_PORT:-50051}:50051"
+    volumes:
+      - type: bind
+        source: ./config/cuda.yaml
+        target: /etc/whispers/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 128
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "whispers-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  kyutai-stt:
+    <<: *hardened
+    image: kyutai-stt:cuda
+    build:
+      context: .
+      dockerfile: docker/kyutai-stt/Dockerfile.cuda
+    command: ["--config", "/etc/kyutai-stt/config.toml"]
+    environment:
+      TOKIO_WORKER_THREADS: "2"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${STT_GPU_DEVICE_ID:-0}"]
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ./models/kyutai-stt
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 256
+    mem_limit: 24g
+    init: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777
+    healthcheck:
+      test: ["CMD", "kyutai-stt-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 300s
+
+  kyutai-tts:
+    <<: *hardened
+    image: kyutai-tts:cuda
+    build:
+      context: .
+      dockerfile: docker/kyutai-tts/Dockerfile.cuda
+    command: ["--config", "/app/config/kyutai-tts-cuda.toml"]
+    environment:
+      TOKIO_WORKER_THREADS: "2"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${TTS_GPU_DEVICE_ID:-0}"]
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ./models/kyutai-tts
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    pids_limit: 128
+    mem_limit: 16g
+    cpus: 4
+    init: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777
+    healthcheck:
+      test: ["CMD", "kyutai-tts-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 600s
+
+networks:
+  backend:
+    internal: true

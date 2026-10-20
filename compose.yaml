@@ -1,0 +1,78 @@
+name: whispers
+
+x-hardened: &hardened
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - backend
+  stop_grace_period: 30s
+
+x-healthcheck: &healthcheck
+  test: ["CMD", "/usr/local/bin/whispers-server", "health", "--endpoint", "http://127.0.0.1:50051"]
+  interval: 2s
+  timeout: 3s
+  retries: 30
+  start_period: 2s
+
+x-fixture: &fixture
+  <<: *hardened
+  profiles: [test]
+  build:
+    context: .
+    target: fixture
+    args:
+      REVISION: ${WHISPERS_REVISION:-unknown}
+  healthcheck: *healthcheck
+
+services:
+  whispers:
+    <<: *hardened
+    build:
+      context: .
+      target: runtime
+      args:
+        REVISION: ${WHISPERS_REVISION:-unknown}
+    environment:
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: whispers
+    env_file:
+      - path: .env.telemetry
+        required: false
+    ports:
+      - "127.0.0.1:${WHISPERS_HOST_PORT:-50051}:50051"
+    volumes:
+      - ./config/local.yaml:/etc/whispers/config.yaml:ro
+    healthcheck: *healthcheck
+
+  stt-fixture:
+    <<: *fixture
+    command: ["serve", "--kind", "stt", "--bind", "0.0.0.0:50051"]
+
+  tts-fixture:
+    <<: *fixture
+    command: ["serve", "--kind", "tts", "--bind", "0.0.0.0:50051"]
+
+  smoke:
+    <<: *hardened
+    profiles: [smoke]
+    build:
+      context: .
+      target: fixture
+      args:
+        REVISION: ${WHISPERS_REVISION:-unknown}
+    command: ["smoke", "--endpoint", "http://whispers:50051"]
+    depends_on:
+      whispers:
+        condition: service_healthy
+      stt-fixture:
+        condition: service_healthy
+      tts-fixture:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  backend:
+    driver: bridge

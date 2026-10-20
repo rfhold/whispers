@@ -1,0 +1,27 @@
+# Linux ARM64/SBSA, not Jetson/L4T. RTX A6000 kernels target compute capability 8.6.
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66 AS build
+ARG TARGETARCH
+RUN test "$TARGETARCH" = arm64
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl cmake g++ make pkg-config && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /rustup-init.sh && sh /rustup-init.sh -y --profile minimal --default-toolchain 1.96.0 && rm /rustup-init.sh
+ENV CUDA_COMPUTE_CAP=86 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
+RUN nvcc --list-gpu-code | grep -x 'sm_86'
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY services/kyutai-stt/ services/kyutai-stt/
+RUN cargo build --release --locked --package kyutai-stt-server --bin kyutai-stt-server --features cuda -j 2
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libstdc++6 && rm -rf /var/lib/apt/lists/*
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility CUDA_CACHE_PATH=/tmp/cuda-cache
+COPY --from=build /build/target/release/kyutai-stt-server /usr/local/bin/kyutai-stt-server
+COPY config/kyutai-stt-cuda.toml /etc/kyutai-stt/config.toml
+COPY proto/LICENSE.googleapis proto/LICENSE.protobuf /usr/share/licenses/kyutai-stt/
+COPY services/kyutai-stt/licenses/LICENSE.moshi /usr/share/licenses/kyutai-stt/LICENSE.moshi
+COPY services/kyutai-stt/model/LICENSE-APACHE /usr/share/licenses/kyutai-stt/LICENSE.model-config
+USER 65532:65532
+EXPOSE 50051
+ENTRYPOINT ["kyutai-stt-server"]
+CMD ["--config", "/etc/kyutai-stt/config.toml"]

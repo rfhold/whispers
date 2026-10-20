@@ -1,0 +1,13 @@
+bind: "0.0.0.0:50051"
+routes:
+  stt:
+    kyutai-stt-2.6b-en: "http://kyutai-stt:50051"
+  tts:
+    kyutai-tts-1.6b-en-fr: "http://kyutai-tts:50051"
+limits:
+  max_message_bytes: 4194304
+  max_concurrent_calls: 64
+  stream_buffer_capacity: 8
+  connect_timeout_ms: 3000
+  default_timeout_ms: 300000
+  shutdown_timeout_ms: 10000
