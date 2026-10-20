@@ -1,0 +1,37 @@
+[package]
+name = "whispers-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "whispers-server"
+
+[dependencies]
+whispers-proto = { path = "../whispers-proto" }
+tonic = { workspace = true, features = ["tls-native-roots"] }
+prost.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+async-stream.workspace = true
+h2 = "0.4"
+http-body = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+bytes.workspace = true
+tonic-health.workspace = true
+tonic-reflection.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+url = "=2.5.7"
+opentelemetry = "=0.32.0"
+opentelemetry-otlp = { version = "=0.32.0", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client", "trace"] }
+opentelemetry_sdk = "=0.32.1"
+tracing = "=0.1.44"
+tracing-opentelemetry = "=0.33.0"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json"] }
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true
