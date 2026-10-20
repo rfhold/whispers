@@ -1,0 +1,9 @@
+/target/
+/models/
+**/__pycache__/
+*.pyc
+**/.venv/
+.env
+.env.*
+!.env.example
+.worktrees/
