@@ -1,0 +1,15 @@
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-prost
+    out: crates/whispers-proto/src/gen
+    opt:
+      - flat_output_dir=true
+  - local: protoc-gen-tonic
+    out: crates/whispers-proto/src/gen
+    opt:
+      - flat_output_dir=true
+inputs:
+  - directory: proto
+    exclude_paths:
+      - proto/google/protobuf
