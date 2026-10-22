@@ -1,0 +1,27 @@
+[project]
+name = "whispers-pyannote-diarization-cpu"
+version = "0.1.0"
+license = "Apache-2.0"
+requires-python = "==3.11.*"
+dependencies = [
+  "pyannote-audio==4.0.4",
+  "torch==2.8.0+cpu",
+  "torchaudio==2.8.0",
+  "torchcodec==0.7.0",
+  "numpy==2.2.6",
+  "scipy==1.16.3",
+  "huggingface-hub==0.35.3",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }

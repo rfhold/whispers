@@ -1,0 +1,39 @@
+[project]
+name = "whispers-pyannote-diarization-cuda"
+version = "0.1.0"
+license = "Apache-2.0"
+requires-python = "==3.11.*"
+dependencies = [
+  "pyannote-audio==4.0.4",
+  "torch==2.9.1+cu128",
+  "torchaudio==2.9.1",
+  "torchcodec==0.8.1",
+  "numpy==2.2.6",
+  "scipy==1.16.3",
+  "huggingface-hub==0.35.3",
+  "setuptools==80.9.0",
+  "wheel==0.45.1",
+  "pybind11==2.13.6",
+  "cmake==3.31.6",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+no-build-isolation-package = ["torchcodec"]
+# setup.py imports torch; static metadata permits resolution without native execution.
+[[tool.uv.dependency-metadata]]
+name = "torchcodec"
+version = "0.8.1"
+requires-python = ">=3.8"
+requires-dist = []
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+torchcodec = { git = "https://github.com/meta-pytorch/torchcodec.git", rev = "c47b7dfe05aec660938437febc2055e6caedca5b" }
