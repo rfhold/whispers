@@ -2,7 +2,7 @@ import * as k8s from "@pulumi/kubernetes";
 import * as pulumi from "@pulumi/pulumi";
 import { createHash } from "node:crypto";
 import { readDeploymentConfig } from "./policy";
-import { name, configPath, configToml, startupSeconds, verifyScript, extraData } from "./model";
+import { name, configPath, configToml, diarizationConfigToml, startupSeconds, verifyScript, extraData } from "./model";
 import { preparationScript } from "./preparation";
 
 export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Config("kubernetes")) {
@@ -29,7 +29,12 @@ export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Con
     spec: { accessModes: ["ReadWriteMany"], volumeMode: "Filesystem", storageClassName: "",
       volumeName: pv.metadata.name, resources: { requests: { storage: settings.storage } } },
   }, { ...options, retainOnDelete: true });
-  const data = { "config.toml": configToml, "prepare.sh": preparationScript(settings.artifactSet), "verify.sh": verifyScript, ...extraData };
+  const scratch = settings.diarization ? new k8s.core.v1.PersistentVolumeClaim(`${name}-recordings`, {
+    metadata: { ...metadata, name: `${name}-recordings` },
+    spec: { accessModes: ["ReadWriteMany"], volumeMode: "Filesystem", storageClassName: "shared-fs",
+      resources: { requests: { storage: "4Gi" } } },
+  }, { ...options, retainOnDelete: true }) : undefined;
+  const data = { "config.toml": settings.diarization ? diarizationConfigToml : configToml, "prepare.sh": preparationScript(settings.artifactSet), "verify.sh": verifyScript, ...extraData };
   const cm = new k8s.core.v1.ConfigMap(`${name}-config`, { metadata: { ...metadata, name: `${name}-config` }, data }, options);
   const securityContext = {
     runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532,
@@ -99,9 +104,14 @@ export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Con
             readinessProbe: { ...health, periodSeconds: 5, failureThreshold: 3 },
             livenessProbe: { ...health, periodSeconds: 10, failureThreshold: 3 },
             volumeMounts: [{ name: "models", mountPath: "/models", subPath: settings.artifactPath, readOnly: true },
-              { name: "config", mountPath: configPath, subPath: "config.toml", readOnly: true }, { name: "tmp", mountPath: "/tmp" }],
+              { name: "config", mountPath: configPath, subPath: "config.toml", readOnly: true }, { name: "tmp", mountPath: "/tmp" },
+              ...(settings.diarization ? [
+                { name: "models", mountPath: "/diarization-models", subPath: settings.diarization.modelPath, readOnly: true },
+                { name: "recordings", mountPath: "/recordings" },
+              ] : [])],
           }], volumes: [
             { name: "models", persistentVolumeClaim: { claimName: pvc.metadata.name, readOnly: true } },
+            ...(scratch ? [{ name: "recordings", persistentVolumeClaim: { claimName: scratch.metadata.name } }] : []),
             { name: "config", configMap: { name: cm.metadata.name, defaultMode: 0o444 } },
             { name: "tmp", emptyDir: { sizeLimit: "256Mi" } },
           ],

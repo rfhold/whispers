@@ -317,6 +317,86 @@ Both expose `health --endpoint http://127.0.0.1:50051` for native gRPC probes.
 Neither executable uses a `serve` subcommand.
 Repeat preparation, verification, and promotion for the other model.
 
+## Optional STT CUDA diarization
+
+This opt-in path changes only `kyutai-stt/prod`; router and TTS deployments remain separate.
+The [STT configuration contract](../infra/pulumi/kyutai-stt/README.md#optional-cuda-diarization) defines the exact keys, mounts, and runtime limits.
+Absent `diarizationEnabled` preserves legacy behavior; literal `false` also disables the option.
+Do not enable diarization in `prepare` phase: that Job only prepares Kyutai STT artifacts.
+
+Before activation:
+
+1. Review Community-1's CC-BY-4.0 license and gated access conditions through the [worker guide](../services/pyannote-diarization/README.md#explicit-model-preparation).
+2. Accept gated access externally through the operator account.
+3. Arrange preparation credentials outside command arguments, logs, repository files, and the service pod.
+4. Build and publish the separate [CUDA diarization image](../docker/kyutai-stt/Dockerfile.diarization-cuda) through the approved immutable-image procedure.
+5. Verify native imports, driver compatibility, and the exact image's worker paths on the target architecture.
+6. Prepare Community-1 outside Pulumi through the worker guide's explicit `prepare.py` procedure.
+7. Choose a new immutable export-relative destination: `pyannote-diarization/3533c8cf8e369892e6b79ff1bf80f7b0286a54ee/<set>`.
+8. Verify its manifest, pinned hashes, real non-symlink ancestors, and read access for UID/GID `65532`.
+9. Exclude all writers from the final artifact tree and its ancestors.
+10. Verify `shared-fs` provisioning, free capacity, access controls, and UID/GID/fsGroup `65532` write access for the separate scratch claim.
+11. Review CPU/RAM budgets and shared CUDA VRAM headroom against target measurements.
+
+Use the CUDA image's isolated Python environment for preparation and artifact verification.
+Never substitute the TTS environment or run model preparation from the Pulumi program.
+The current model PVC supplies the read-only Community-1 subPath; preserve the Kyutai STT subPath and its independent verification assertion.
+Pulumi's path grammar does not prove filesystem identity, immutability, available capacity, or model readiness.
+
+The scratch PVC requests `4Gi` from `shared-fs` and mounts at `/recordings`.
+It is separate from the model PVC and private to the STT workload, not a shared input exchange.
+The backend creates private per-session directories and removes them after normal completion or cancellation.
+A crash can leave private audio on retained storage; inspect residual data through a separately authorized recovery procedure.
+Do not mount this claim into other workloads.
+Do not assume a storage request enforces a hard filesystem quota.
+The ordinary `256Mi` disk-backed `/tmp` remains separate; no recording uses tmpfs.
+
+After these checks, configure only the STT stack:
+
+```bash
+(
+  set -eu
+  cd infra/pulumi/kyutai-stt
+  pulumi config set phase serve --stack prod
+  pulumi config set image "${STT_DIARIZATION_IMAGE:?Set the verified immutable diarization image reference}" --stack prod
+  pulumi config set diarizationModelPath "${DIARIZATION_MODEL_PATH:?Set the verified export-relative immutable path}" --stack prod
+  pulumi config set diarizationArtifactsVerified true --stack prod
+  pulumi config set diarizationEnabled true --stack prod
+  pulumi config set serveCpuRequest 2 --stack prod
+  pulumi config set serveCpuLimit 8 --stack prod
+  pulumi config set serveMemoryRequest 16Gi --stack prod
+  pulumi config set serveMemoryLimit 64Gi --stack prod
+  pulumi config --stack prod
+  pulumi preview --stack prod --diff
+)
+```
+
+The `diarizationArtifactsVerified` assertion acknowledges only the separate Community-1 checks; `artifactsVerified=true` remains mandatory for Kyutai STT.
+Clear the diarization assertion before any model-path or relevant image change, then reverify the exact artifacts.
+Use the ordinary explicit `serve*` resource keys; no optional-mode resource defaults exist.
+The diarization deployment profile uses CPU request `2`, CPU limit `8`, RAM request `16Gi`, and RAM limit `64Gi`.
+These values express an operator budget, not measured requirements or a four-hour capacity guarantee.
+Stock global clustering can require quadratic RAM; input duration alone does not bound practical memory use.
+
+Review the preview for the retained `kyutai-stt-recordings` PVC, unchanged model PV/PVC, exact read-only subPath, and config-checksum rollout.
+Stop on unexpected model replacement, namespace changes, router/TTS changes, resource adoption, or deletion.
+After separate approval of that exact preview, apply only `kyutai-stt/prod` through the normal procedure.
+STT uses `Recreate`, so this transition causes downtime.
+Verify actual scratch permissions and offline model access before any separately authorized inference test.
+STT health does not prove Community-1 inference: the child verifies and loads its model on each diarization call.
+The 14,400-second audio cap and 14,400-second finalization window do not prove four-hour capacity.
+The backend's total timeout is 28,800 seconds; plain STT keeps its 60-second audio cap.
+Client and router deadlines remain separate constraints; this procedure does not change them.
+
+For rollback, keep `phase=serve` and restore the prior immutable STT image and explicit budgets.
+Set `diarizationEnabled=false` before the preview.
+Preserve the prior Kyutai `artifactSet` and its verified assertion.
+The preview removes optional mounts and returns to the legacy config; Pulumi retains the scratch PVC rather than deletes it.
+Do not delete artifacts, private residual data, or the retained PVC as part of rollback.
+After disablement, the retained PVC can remain outside Pulumi state.
+Before reactivation, inspect its ownership and authorize any required import; do not silently adopt or recreate it.
+For rollback between diarization versions, restore the prior verified path, image, and budgets instead of phase `prepare`.
+
 ## Network and TLS checks
 
 The router Service is private `ClusterIP`, port `50051`, with `appProtocol: kubernetes.io/h2c`.

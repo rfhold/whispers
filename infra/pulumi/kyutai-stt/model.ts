@@ -10,6 +10,17 @@ max_audio_seconds = 60
 request_timeout_seconds = 300
 startup_timeout_seconds = 300
 `;
+export const diarizationRevision = "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee";
+export const diarizationConfigToml = configToml.replace("request_timeout_seconds = 300", "request_timeout_seconds = 28800") + `
+[diarization]
+python = "/opt/diarization/.venv/bin/python"
+worker_path = "/opt/diarization/worker.py"
+model_dir = "/diarization-models"
+scratch_dir = "/recordings"
+device = "cuda:0"
+max_audio_seconds = 14400
+finalization_timeout_seconds = 14400
+`;
 export const verifyScript = `test -f "$1/model.safetensors"
 test "$(stat -c %s "$1/model.safetensors")" = 5234275128
 test "$(stat -c %s "$1/tokenizer_en_audio_4000.model")" = 59339

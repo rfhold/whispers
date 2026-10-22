@@ -28,6 +28,45 @@ The program and project schema supply no defaults for these deployment inputs.
 The recorded `artifactsVerified` value is an operator assertion; local tests do not verify live artifacts.
 The fixed `/tmp` emptyDir limit is `256Mi`; it does not replace the operator's container memory budget.
 
+## Optional CUDA diarization
+
+Diarization changes only the STT service, and requires a compatible immutable image from `Dockerfile.diarization-cuda`.
+Absent configuration preserves the legacy STT config, mounts, and resource graph.
+These optional keys use the same `kyutai-stt` prefix:
+
+| Key | Contract |
+| --- | --- |
+| `diarizationEnabled` | Literal string `true` or `false`; absent means `false`. Only `serve` permits `true`. |
+| `diarizationModelPath` | Required when enabled: `pyannote-diarization/3533c8cf8e369892e6b79ff1bf80f7b0286a54ee/<set>`, relative to the current model export. |
+| `diarizationArtifactsVerified` | Required literal string `true` when enabled, after separate Community-1 verification. |
+
+The `<set>` component follows `[a-z0-9][a-z0-9-]{0,39}`; absolute paths, traversal, and other revisions fail validation.
+The operator must verify real ancestors, artifact hashes, UID `65532` access, and immutable ownership outside the runtime user.
+This assertion does not replace `artifactsVerified`, which still gates the Kyutai STT artifacts.
+When disabled, the policy ignores the two diarization artifact keys.
+
+Follow the [manual deployment procedure](../../../docs/deployment.md#optional-stt-cuda-diarization) for separate model preparation, activation, and rollback.
+Pulumi never prepares Community-1, accepts gated terms, or passes runtime credentials.
+The service retains its offline environment and egress denial.
+
+The enabled service uses the exact [CUDA diarization config](../../../config/kyutai-stt-diarization-cuda.toml).
+It permits 14,400 seconds of audio, 14,400 seconds for finalization, and a 28,800-second total backend timeout.
+Plain STT retains its 60-second audio cap.
+The Python interpreter and worker paths remain `/opt/diarization/.venv/bin/python` and `/opt/diarization/worker.py`; both select `cuda:0`.
+
+The second read-only mount uses the current `kyutai-stt-models` PVC at `/diarization-models` with the exact verified subPath.
+A separate retained PVC, `kyutai-stt-recordings`, requests `4Gi` from `shared-fs` with RWX Filesystem access.
+Only STT mounts this claim, at `/recordings`; it contains private per-session directories, not model artifacts.
+The pod uses UID/GID and fsGroup `65532`; the operator must verify actual server-side permissions.
+No privileged permission-fix container runs.
+The `/tmp` emptyDir remains disk-backed and bounded at `256Mi`; recordings do not use tmpfs.
+Storage requests do not establish a filesystem quota; verify actual capacity and enforcement.
+
+The ordinary explicit `serve*` CPU/RAM inputs also govern diarization; the program invents no alternate budget.
+Four-hour stock global clustering requires target RAM/VRAM and runtime measurements; the input cap is not a capacity guarantee.
+The config checksum covers the selected config and causes a pod update when the mode changes.
+Health probes establish STT readiness, not a successful Community-1 inference; the worker verifies artifacts on each invocation.
+
 ## Preconditions
 
 - Verify the current backend, account, `prod` stack, and cluster identity before any Pulumi operation.
@@ -97,7 +136,8 @@ The operator must exclude other writers from active artifact directories; a read
 | Preparation NetworkPolicy | `kyutai-stt-prepare-network` |
 
 The PV uses RWX, Filesystem, an empty storage class, `Retain`, and an explicit claim reference.
-The PVC binds explicitly to that PV. Pulumi retains both resources on delete; it does not retain other project resources.
+The PVC binds explicitly to that PV. Pulumi retains both resources on delete, plus the optional recordings PVC.
+Other project resources do not use retention.
 The PV exposes the current shared export, not a separate quota or security boundary.
 The trusted preparation Job has write access to the export; inference mounts only the exact completed subdirectory read-only at `/models`.
 

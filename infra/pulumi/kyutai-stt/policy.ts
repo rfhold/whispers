@@ -1,6 +1,6 @@
-import { name, revision } from "./model";
+import { name, revision, diarizationRevision } from "./model";
 
-export interface ConfigReader { require(key: string): string }
+export interface ConfigReader { require(key: string): string; get(key: string): string | undefined }
 
 export function requireImmutableImage(image: string): string {
   const expected = `cr.holdenitdown.net/rfhold/${name}@sha256:`;
@@ -51,8 +51,22 @@ export function readDeploymentConfig(config: ConfigReader, kubernetes: ConfigRea
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(artifactSet) || /\s/.test(artifactSet)) throw new Error("artifactSet must be a safe lowercase component of at most 40 characters");
   const storage = config.require("storage");
   bytes(storage, "storage");
+  const enabled = config.get("diarizationEnabled") ?? "false";
+  if (enabled !== "true" && enabled !== "false") throw new Error("diarizationEnabled must be literal true or false");
+  let diarization: { modelPath: string } | undefined;
+  if (enabled === "true") {
+    if (phase !== "serve") throw new Error("diarizationEnabled requires serve phase; prepare Community-1 outside Pulumi");
+    const modelPath = config.require("diarizationModelPath");
+    const prefix = `pyannote-diarization/${diarizationRevision}/`;
+    const set = modelPath.slice(prefix.length);
+    if (!modelPath.startsWith(prefix) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(set) || /\s/.test(modelPath)) {
+      throw new Error(`diarizationModelPath must be ${prefix}<safe lowercase immutable set of at most 40 characters>`);
+    }
+    if (config.require("diarizationArtifactsVerified") !== "true") throw new Error("diarizationArtifactsVerified must be true after separate Community-1 operator verification");
+    diarization = { modelPath };
+  }
   return {
-    context, namespace, image, phase, artifactSet, storage,
+    context, namespace, image, phase, artifactSet, storage, diarization,
     artifactPath: `${name}/${revision}/${artifactSet}`,
     serveResources: budget(config, "serve"), prepareResources: budget(config, "prepare"),
   };

@@ -4,18 +4,23 @@ import { spawnSync } from "node:child_process";
 import { before, after, test } from "node:test";
 import * as pulumi from "@pulumi/pulumi";
 import { readDeploymentConfig, requireImmutableImage } from "./policy";
-import { name, revision, configPath, configToml, startupSeconds, prepareCommand, verifyScript, extraData } from "./model";
+import { createHash } from "node:crypto";
+import { name, revision, diarizationRevision, diarizationConfigToml, configPath, configToml, startupSeconds, prepareCommand, verifyScript, extraData } from "./model";
 import { preparationScript } from "./preparation";
 
 const phase = process.env.TEST_PHASE ?? "serve";
 const image = `cr.holdenitdown.net/rfhold/${name}@sha256:${"a".repeat(64)}`;
+const diarization = process.env.TEST_DIARIZATION === "true";
+const diarizationValues = {
+  diarizationEnabled: "true", diarizationModelPath: `pyannote-diarization/${diarizationRevision}/test-set`, diarizationArtifactsVerified: "true",
+};
 const valid = {
   namespace: "whispers", image, phase, artifactsVerified: "true", artifactSet: process.env.TEST_ARTIFACT_SET ?? "test-set", storage: "20Gi",
   serveCpuRequest: "100m", serveCpuLimit: "1", serveMemoryRequest: "1Gi", serveMemoryLimit: "2Gi",
   prepareCpuRequest: "50m", prepareCpuLimit: "500m", prepareMemoryRequest: "128Mi", prepareMemoryLimit: "1Gi",
 };
 function reader(values: Record<string, string>) {
-  return { require(key: string) { if (!(key in values)) throw new Error(`missing required ${key}`); return values[key]; } };
+  return { get(key: string) { return values[key]; }, require(key: string) { if (!(key in values)) throw new Error(`missing required ${key}`); return values[key]; } };
 }
 function validate(values: Record<string, string> = valid, context = "pantheon") {
   return readDeploymentConfig(reader(values), reader({ context }));
@@ -24,7 +29,7 @@ const records: { type: string; name: string; inputs: Record<string, any>; id?: s
 const options = new Map<string, pulumi.ResourceOptions>();
 const previous = { config: process.env.PULUMI_CONFIG, secrets: process.env.PULUMI_CONFIG_SECRET_KEYS };
 before(async () => {
-  process.env.PULUMI_CONFIG = JSON.stringify({ "kubernetes:context": "pantheon", ...Object.fromEntries(Object.entries(valid).map(([key, value]) => [`${name}:${key}`, value])) });
+  process.env.PULUMI_CONFIG = JSON.stringify({ "kubernetes:context": "pantheon", ...Object.fromEntries(Object.entries({ ...valid, ...(diarization ? diarizationValues : {}) }).map(([key, value]) => [`${name}:${key}`, value])) });
   process.env.PULUMI_CONFIG_SECRET_KEYS = "[]";
   await pulumi.runtime.setMocks({
     newResource(args) {
@@ -77,7 +82,12 @@ test("requires fixed target, digest, explicit phase, artifact selection, storage
 test("validates explicit production configuration with deployment policy", () => {
   const source = readFileSync(`${__dirname}/Pulumi.prod.yaml`, "utf8");
   const stack = require("js-yaml").load(source) as { config: Record<string, unknown> };
-  const config = (prefix: string) => ({ require(key: string): string {
+  const config = (prefix: string) => ({ get(key: string): string | undefined {
+    const value = stack.config[`${prefix}:${key}`];
+    if (value === undefined) return undefined;
+    assert.equal(typeof value, "string", `${prefix}:${key} must be explicit string config`);
+    return value as string;
+  }, require(key: string): string {
     const value = stack.config[`${prefix}:${key}`];
     assert.equal(typeof value, "string", `${prefix}:${key} must be explicit string config`);
     return value as string;
@@ -90,7 +100,7 @@ test("validates explicit production configuration with deployment policy", () =>
   assert.equal(deployment.artifactPath, `${name}/${revision}/initial`);
   assert.equal(deployment.storage, "20Gi");
   assert.deepEqual(deployment.serveResources, {
-    requests: { cpu: "2", memory: "16Gi" }, limits: { cpu: "8", memory: "24Gi" },
+    requests: { cpu: "2", memory: "16Gi" }, limits: { cpu: "8", memory: deployment.diarization ? "64Gi" : "24Gi" },
   });
   assert.deepEqual(deployment.prepareResources, {
     requests: { cpu: "500m", memory: "1Gi" }, limits: { cpu: "2", memory: "4Gi" },
@@ -140,8 +150,10 @@ test("hardens Mars pods and explicitly shares CUDA without GPU resource quantiti
 });
 test("uses the exact config, truthful health CLI, and mutually exclusive explicit preparation", () => {
   const cm = resource("kubernetes:core/v1:ConfigMap", "-config").data;
-  assert.equal(cm["config.toml"], readFileSync(`${__dirname}/../../../config/${name}-cuda.toml`, "utf8"));
-  assert.equal(cm["config.toml"], configToml); assert.match(configToml, /device = "cuda:0"/);
+  assert.equal(cm["config.toml"], readFileSync(`${__dirname}/../../../config/${name}${diarization ? "-diarization" : ""}-cuda.toml`, "utf8"));
+  assert.equal(cm["config.toml"], diarization ? diarizationConfigToml : configToml); assert.match(configToml, /device = "cuda:0"/);
+  const template = phase === "serve" ? resource("kubernetes:apps/v1:Deployment", "").spec.template : resource("kubernetes:batch/v1:Job", `-prepare-${valid.artifactSet}-job`).spec.template;
+  assert.equal(template.metadata.annotations["whispers.holdenitdown.net/config-checksum"], createHash("sha256").update(JSON.stringify({ "config.toml": cm["config.toml"], "prepare.sh": cm["prepare.sh"], "verify.sh": cm["verify.sh"], ...extraData })).digest("hex"));
   assert.equal(cm["verify.sh"], verifyScript); assert.equal(cm["prepare.sh"], preparationScript(valid.artifactSet));
   const container = pod().containers[0];
   if (phase === "serve") {
@@ -185,7 +197,7 @@ test("has only a private Service, router-only ingress, offline serving, and sepa
   assert.deepEqual(prep.egress[0], { to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } }], ports: [{ port: 53, protocol: "UDP" }, { port: 53, protocol: "TCP" }] });
   assert.deepEqual(prep.egress[1].ports, [{ port: 443, protocol: "TCP" }]);
   assert.equal(prep.egress[1].to[0].ipBlock.cidr, "0.0.0.0/0"); assert.ok(prep.egress[1].to[0].ipBlock.except.includes("10.0.0.0/8"));
-  assert.deepEqual(records.map((r) => r.type).sort(), ["pulumi:pulumi:Stack", "pulumi:providers:kubernetes", "kubernetes:core/v1:Namespace", "kubernetes:core/v1:PersistentVolume", "kubernetes:core/v1:PersistentVolumeClaim", "kubernetes:core/v1:ConfigMap", "kubernetes:core/v1:Service", "kubernetes:networking.k8s.io/v1:NetworkPolicy", "kubernetes:networking.k8s.io/v1:NetworkPolicy", phase === "serve" ? "kubernetes:apps/v1:Deployment" : "kubernetes:batch/v1:Job"].sort());
+  assert.deepEqual(records.map((r) => r.type).sort(), ["pulumi:pulumi:Stack", "pulumi:providers:kubernetes", "kubernetes:core/v1:Namespace", "kubernetes:core/v1:PersistentVolume", "kubernetes:core/v1:PersistentVolumeClaim", ...(diarization ? ["kubernetes:core/v1:PersistentVolumeClaim"] : []), "kubernetes:core/v1:ConfigMap", "kubernetes:core/v1:Service", "kubernetes:networking.k8s.io/v1:NetworkPolicy", "kubernetes:networking.k8s.io/v1:NetworkPolicy", phase === "serve" ? "kubernetes:apps/v1:Deployment" : "kubernetes:batch/v1:Job"].sort());
   const workload = options.get(phase === "serve" ? `kubernetes:apps/v1:Deployment::${name}` : `kubernetes:batch/v1:Job::${name}-prepare-${valid.artifactSet}-job`);
   assert.equal((workload?.dependsOn as pulumi.Resource[]).length, 2);
 });
@@ -236,8 +248,47 @@ test("preserves artifact grammar and paths with DNS-safe bounded preparation Job
     if (valid.artifactSet.length === 40) assert.equal(expected.length, 63);
   }
 });
+test("diarization is opt-in with strict independent gates and pinned safe model paths", () => {
+  assert.equal(validate().diarization, undefined);
+  assert.equal(validate({ ...valid, diarizationEnabled: "false" }).diarization, undefined);
+  for (const bad of ["", "True", "1", "true\n", " false"]) assert.throws(() => validate({ ...valid, diarizationEnabled: bad }), /diarizationEnabled/);
+  const enabled = { ...valid, phase: "serve", ...diarizationValues };
+  assert.equal(validate(enabled).diarization?.modelPath, diarizationValues.diarizationModelPath);
+  for (const key of ["diarizationModelPath", "diarizationArtifactsVerified"]) {
+    const missing: Record<string, string> = { ...enabled }; delete missing[key];
+    assert.throws(() => validate(missing), new RegExp(key));
+  }
+  for (const bad of ["false", "True", "true\n"]) assert.throws(() => validate({ ...enabled, diarizationArtifactsVerified: bad }), /diarizationArtifactsVerified/);
+  for (const bad of ["../models", "/export/models/x", `pyannote-diarization/${diarizationRevision}/../x`, `pyannote-diarization/${diarizationRevision}/x/y`, diarizationValues.diarizationModelPath.replace(diarizationRevision, "a".repeat(40)), `${diarizationValues.diarizationModelPath}\n`, `pyannote-diarization/${diarizationRevision}/${"a".repeat(41)}`]) {
+    assert.throws(() => validate({ ...enabled, diarizationModelPath: bad }), /diarizationModelPath/);
+  }
+  assert.throws(() => validate({ ...enabled, artifactsVerified: "false" }), /artifactsVerified/);
+  assert.throws(() => validate({ ...enabled, phase: "prepare" }), /serve phase/);
+});
+test("isolates retained disk-backed scratch and mounts verified Community-1 read-only", () => {
+  const spec = pod(); const mounts = spec.containers[0].volumeMounts;
+  const claims = records.filter((r) => r.type === "kubernetes:core/v1:PersistentVolumeClaim");
+  assert.equal(claims.length, diarization ? 2 : 1);
+  if (!diarization) {
+    assert.equal(mounts.some((m: any) => ["/recordings", "/diarization-models"].includes(m.mountPath)), false);
+    return;
+  }
+  const scratch = resource("kubernetes:core/v1:PersistentVolumeClaim", "-recordings");
+  assert.deepEqual(scratch.spec, { accessModes: ["ReadWriteMany"], volumeMode: "Filesystem", storageClassName: "shared-fs", resources: { requests: { storage: "4Gi" } } });
+  assert.equal(options.get(`kubernetes:core/v1:PersistentVolumeClaim::${name}-recordings`)?.retainOnDelete, true);
+  assert.equal(spec.securityContext.fsGroup, 65532);
+  assert.deepEqual(mounts.find((m: any) => m.mountPath === "/diarization-models"), { name: "models", mountPath: "/diarization-models", subPath: diarizationValues.diarizationModelPath, readOnly: true });
+  assert.deepEqual(mounts.find((m: any) => m.mountPath === "/recordings"), { name: "recordings", mountPath: "/recordings" });
+  assert.deepEqual(spec.volumes.find((v: any) => v.name === "recordings"), { name: "recordings", persistentVolumeClaim: { claimName: `${name}-recordings` } });
+  assert.notEqual(createHash("sha256").update(configToml).digest("hex"), createHash("sha256").update(diarizationConfigToml).digest("hex"));
+});
+test("also checks enabled diarization in an isolated mock process", () => {
+  if (process.env.TEST_PHASE || diarization) return;
+  const result = spawnSync(process.execPath, ["test", "index.test.ts"], { cwd: __dirname, env: { ...process.env, TEST_DIARIZATION: "true" }, encoding: "utf8", timeout: 120000 });
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
 test("also checks preparation edge cases in isolated mock processes", () => {
-  if (process.env.TEST_PHASE) return;
+  if (process.env.TEST_PHASE || diarization) return;
   for (const artifactSet of ["a", "set-", "a".repeat(39) + "-"]) {
     const result = spawnSync(process.execPath, ["test", "index.test.ts"], { cwd: __dirname, env: { ...process.env, TEST_PHASE: "prepare", TEST_ARTIFACT_SET: artifactSet }, encoding: "utf8", timeout: 120000 });
     assert.equal(result.status, 0, `${artifactSet}: ${result.stdout}\n${result.stderr}`);
