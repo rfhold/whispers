@@ -2654,6 +2654,7 @@ dependencies = [
  "futures-util",
  "ratatui",
  "rtrb",
+ "rustix",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -10,7 +10,6 @@ use std::sync::{
 use std::time::Duration;
 
 pub const RATE: usize = 24_000;
-pub const MAX_SAMPLES: usize = RATE * 60;
 pub const FRAME_SAMPLES: usize = 1_920;
 
 // A finite, centered windowed-sinc filter. Integer phase preserves continuity
@@ -119,7 +118,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn open() -> Result<Self> {
+    pub fn open(seconds: u64) -> Result<Self> {
         let device = cpal::default_host()
             .default_input_device()
             .context("no default input device")?;
@@ -129,19 +128,35 @@ impl Capture {
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
         validate(&config)?;
+        let limit = crate::storage::byte_limit(seconds, config.sample_rate.0 as usize)? / 2;
         let (producer, consumer) = RingBuffer::new(config.sample_rate.0 as usize * 2);
         let state = Arc::new(AtomicU8::new(0));
         let level = Arc::new(AtomicU32::new(0));
         let stream = match format {
-            SampleFormat::F32 => {
-                input::<f32>(&device, &config, producer, state.clone(), level.clone())
-            }
-            SampleFormat::I16 => {
-                input::<i16>(&device, &config, producer, state.clone(), level.clone())
-            }
-            SampleFormat::U16 => {
-                input::<u16>(&device, &config, producer, state.clone(), level.clone())
-            }
+            SampleFormat::F32 => input::<f32>(
+                &device,
+                &config,
+                producer,
+                state.clone(),
+                level.clone(),
+                limit,
+            ),
+            SampleFormat::I16 => input::<i16>(
+                &device,
+                &config,
+                producer,
+                state.clone(),
+                level.clone(),
+                limit,
+            ),
+            SampleFormat::U16 => input::<u16>(
+                &device,
+                &config,
+                producer,
+                state.clone(),
+                level.clone(),
+                limit,
+            ),
             _ => bail!("unsupported input format {format}; use f32, i16, or u16 default audio"),
         }?;
         stream
@@ -172,9 +187,12 @@ impl Capture {
             2 => bail!("microphone device error; press N"),
             _ => {}
         }
-        let mut input = Vec::with_capacity(self.consumer.slots());
-        while let Ok(sample) = self.consumer.pop() {
-            input.push(sample);
+        let available = self.consumer.slots();
+        let mut input = Vec::with_capacity(available);
+        for _ in 0..available {
+            if let Ok(sample) = self.consumer.pop() {
+                input.push(sample);
+            }
         }
         Ok(pcm16(&self.resampler.process(&input, finish)))
     }
@@ -186,13 +204,13 @@ fn input<T>(
     mut producer: Producer<f32>,
     state: Arc<AtomicU8>,
     level: Arc<AtomicU32>,
+    limit: usize,
 ) -> Result<Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
-    let limit = config.sample_rate.0 as usize * 60;
     let mut count = 0;
     let error_state = state.clone();
     Ok(device.build_input_stream(
@@ -401,7 +419,7 @@ mod tests {
         const {
             assert!(FRAME_SAMPLES * 2 <= 15_360);
         }
-        assert_eq!(MAX_SAMPLES * 2, 2_880_000);
+        assert_eq!(crate::storage::byte_limit(60, RATE).unwrap(), 2_880_000);
     }
 
     #[test]

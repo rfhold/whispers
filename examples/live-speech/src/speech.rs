@@ -48,31 +48,105 @@ pub async fn check_connection(channel: Channel) -> Result<()> {
 pub struct Transcript {
     pub text: String,
     pub is_final: bool,
+    pub turns: String,
 }
 
 impl Transcript {
-    fn update(&mut self, response: stt::StreamingRecognizeResponse) -> Result<()> {
+    fn update(
+        &mut self,
+        response: stt::StreamingRecognizeResponse,
+        diarization: bool,
+    ) -> Result<()> {
         for result in response.results {
+            ensure!(
+                !self.is_final || !diarization,
+                "invalid response after final diarized transcript"
+            );
             if let Some(alternative) = result.alternatives.into_iter().next() {
+                let cap = if diarization { 1_048_576 } else { 65_536 };
                 ensure!(
-                    alternative.transcript.len() <= 65_536,
-                    "transcript exceeds 64 KiB limit"
+                    alternative.transcript.len() <= cap,
+                    "transcript exceeds byte limit {cap}"
                 );
+                self.turns.clear();
+                if diarization && result.is_final {
+                    ensure!(
+                        alternative.transcript.trim().is_empty() || !alternative.words.is_empty(),
+                        "invalid final diarization response: missing words"
+                    );
+                    let mut label = None;
+                    let mut reconstructed = String::new();
+                    for word in alternative.words {
+                        ensure!(
+                            !word.word.is_empty() && !word.word.chars().any(char::is_whitespace),
+                            "invalid final diarization response: expected whitespace words"
+                        );
+                        ensure!(
+                            word.speaker_label.len() <= 256
+                                && !word.speaker_label.chars().any(char::is_control),
+                            "invalid final diarization response: unsafe speaker label"
+                        );
+                        let speaker = if word.speaker_label.trim().is_empty() {
+                            "unknown"
+                        } else {
+                            &word.speaker_label
+                        };
+                        if label.as_deref() != Some(speaker) {
+                            if !self.turns.is_empty() {
+                                self.turns.push('\n');
+                            }
+                            self.turns.push_str(speaker);
+                            self.turns.push(':');
+                            label = Some(speaker.to_owned());
+                        }
+                        self.turns.push(' ');
+                        self.turns.push_str(&word.word);
+                        if !reconstructed.is_empty() {
+                            reconstructed.push(' ');
+                        }
+                        reconstructed.push_str(&word.word);
+                        ensure!(
+                            self.turns.len() <= cap && reconstructed.len() <= cap,
+                            "speaker transcript exceeds 1 MiB limit"
+                        );
+                    }
+                    ensure!(
+                        alternative
+                            .transcript
+                            .split_whitespace()
+                            .eq(reconstructed.split_whitespace()),
+                        "invalid final diarization response: words do not match cumulative transcript"
+                    );
+                }
                 self.text = alternative.transcript;
                 self.is_final = result.is_final;
+            } else if diarization && result.is_final {
+                anyhow::bail!("invalid final diarization response: missing alternative");
             }
         }
         Ok(())
     }
 }
 
-pub fn stt_config() -> stt::StreamingRecognizeRequest {
+pub fn deadline(diarization: bool) -> Duration {
+    if diarization {
+        Duration::from_secs(28_800)
+    } else {
+        DEADLINE
+    }
+}
+
+pub fn stt_config(diarization: bool) -> stt::StreamingRecognizeRequest {
     use stt::streaming_recognize_request::StreamingRequest;
     stt::StreamingRecognizeRequest {
         streaming_request: Some(StreamingRequest::StreamingConfig(
             stt::StreamingRecognitionConfig {
                 config: Some(stt::RecognitionConfig {
                     model: "kyutai-stt-2.6b-en".into(),
+                    features: diarization.then(|| stt::RecognitionFeatures {
+                        diarization_config: Some(Default::default()),
+                        ..Default::default()
+                    }),
                     language_codes: vec!["en-US".into()],
                     decoding_config: Some(
                         stt::recognition_config::DecodingConfig::ExplicitDecodingConfig(
@@ -98,8 +172,9 @@ pub fn stt_config() -> stt::StreamingRecognizeRequest {
 
 fn stt_requests(
     input: mpsc::Receiver<Vec<u8>>,
+    diarization: bool,
 ) -> impl Stream<Item = stt::StreamingRecognizeRequest> {
-    tokio_stream::iter([stt_config()]).chain(ReceiverStream::new(input).map(|audio| {
+    tokio_stream::iter([stt_config(diarization)]).chain(ReceiverStream::new(input).map(|audio| {
         stt::StreamingRecognizeRequest {
             streaming_request: Some(stt::streaming_recognize_request::StreamingRequest::Audio(
                 audio,
@@ -113,28 +188,34 @@ pub async fn recognize(
     channel: Channel,
     input: mpsc::Receiver<Vec<u8>>,
     updates: watch::Sender<Transcript>,
+    diarization: bool,
 ) -> Result<()> {
-    tokio::time::timeout(DEADLINE, async {
-        let mut client =
-            stt::speech_client::SpeechClient::new(channel).max_decoding_message_size(131_072);
-        let mut request = tonic::Request::new(stt_requests(input));
-        request.set_timeout(DEADLINE);
+    tokio::time::timeout(deadline(diarization), async {
+        let mut client = stt::speech_client::SpeechClient::new(channel)
+            .max_decoding_message_size(if diarization { 4_194_304 } else { 131_072 });
+        let mut request = tonic::Request::new(stt_requests(input, diarization));
+        request.set_timeout(deadline(diarization));
         let responses = client.streaming_recognize(request).await?.into_inner();
-        consume_transcripts(responses, updates).await
+        consume_transcripts(responses, updates, diarization).await
     })
     .await
     .context("STT session deadline exceeded")?
 }
 
-async fn consume_transcripts<S>(mut responses: S, updates: watch::Sender<Transcript>) -> Result<()>
+async fn consume_transcripts<S>(
+    mut responses: S,
+    updates: watch::Sender<Transcript>,
+    diarization: bool,
+) -> Result<()>
 where
     S: Stream<Item = Result<stt::StreamingRecognizeResponse, tonic::Status>> + Unpin,
 {
     let mut transcript = Transcript::default();
     while let Some(response) = responses.try_next().await? {
-        transcript.update(response)?;
+        transcript.update(response, diarization)?;
         updates.send_replace(transcript.clone());
     }
+    ensure!(transcript.is_final, "STT ended without a final transcript");
     Ok(())
 }
 
@@ -254,17 +335,203 @@ mod tests {
             Ok(response("hello", false)),
             Ok(response("hello world", true)),
         ]);
-        consume_transcripts(responses, tx).await.unwrap();
+        consume_transcripts(responses, tx, false).await.unwrap();
         assert_eq!(
             *rx.borrow(),
             Transcript {
                 text: "hello world".into(),
-                is_final: true
+                is_final: true,
+                turns: String::new(),
             }
         );
         let (tx, _) = watch::channel(Transcript::default());
         let responses = tokio_stream::iter([Err(tonic::Status::unavailable("mock failure"))]);
-        assert!(consume_transcripts(responses, tx).await.is_err());
+        assert!(consume_transcripts(responses, tx, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_diarized_final_succeeds_but_missing_final_or_alternative_fails() {
+        for silence in ["", " \t\n"] {
+            let (tx, rx) = watch::channel(Transcript::default());
+            consume_transcripts(tokio_stream::iter([Ok(response(silence, true))]), tx, true)
+                .await
+                .unwrap();
+            assert!(rx.borrow().is_final);
+            assert_eq!(rx.borrow().text, silence);
+            assert!(rx.borrow().turns.is_empty());
+        }
+        assert!(
+            Transcript::default()
+                .update(response("speech without words", true), true)
+                .is_err()
+        );
+        let mut missing_alternative = response("", true);
+        missing_alternative.results[0].alternatives.clear();
+        assert!(
+            Transcript::default()
+                .update(missing_alternative, true)
+                .is_err()
+        );
+        let (tx, _) = watch::channel(Transcript::default());
+        assert!(
+            consume_transcripts(tokio_stream::iter([Ok(response("", false))]), tx, true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn diarized_speaker_labels_are_byte_bounded_and_control_free() {
+        for (speaker_label, valid, expected) in [
+            (String::new(), true, "unknown: hello".to_owned()),
+            ("   ".to_owned(), true, "unknown: hello".to_owned()),
+            ("x".repeat(256), true, format!("{}: hello", "x".repeat(256))),
+            ("é".repeat(128), true, format!("{}: hello", "é".repeat(128))),
+            ("x".repeat(257), false, String::new()),
+            ("é".repeat(129), false, String::new()),
+            ("speaker\nother".to_owned(), false, String::new()),
+            ("\t".to_owned(), false, String::new()),
+            ("\u{1b}[31m".to_owned(), false, String::new()),
+            ("\u{7f}".to_owned(), false, String::new()),
+        ] {
+            let mut final_response = response("hello", true);
+            final_response.results[0].alternatives[0].words = vec![stt::WordInfo {
+                word: "hello".into(),
+                speaker_label,
+                ..Default::default()
+            }];
+            let mut transcript = Transcript::default();
+            let result = transcript.update(final_response, true);
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(transcript.turns, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provisional_stream_stays_active_until_final_and_halfclose() {
+        let (responses, input) = mpsc::channel(2);
+        let (updates, mut observed) = watch::channel(Transcript::default());
+        let task = tokio::spawn(consume_transcripts(
+            ReceiverStream::new(input),
+            updates,
+            true,
+        ));
+        responses.send(Ok(response("hello", false))).await.unwrap();
+        observed.changed().await.unwrap();
+        assert!(!task.is_finished());
+        assert!(!observed.borrow().is_final);
+        let mut final_response = response("hello", true);
+        final_response.results[0].alternatives[0].words = vec![stt::WordInfo {
+            word: "hello".into(),
+            speaker_label: "speaker_0".into(),
+            ..Default::default()
+        }];
+        responses.send(Ok(final_response)).await.unwrap();
+        drop(responses);
+        task.await.unwrap().unwrap();
+        assert_eq!(observed.borrow().turns, "speaker_0: hello");
+    }
+
+    #[tokio::test]
+    async fn diarized_final_turns_unknown_and_invalid_responses() {
+        let mut final_response = response("hello there friend again", true);
+        final_response.results[0].alternatives[0].words = [
+            ("hello", "speaker_0"),
+            ("there", "speaker_0"),
+            ("friend", ""),
+            ("again", "speaker_0"),
+        ]
+        .into_iter()
+        .map(|(word, speaker_label)| stt::WordInfo {
+            word: word.into(),
+            speaker_label: speaker_label.into(),
+            ..Default::default()
+        })
+        .collect();
+        let (tx, rx) = watch::channel(Transcript::default());
+        consume_transcripts(
+            tokio_stream::iter([Ok(response("hello", false)), Ok(final_response.clone())]),
+            tx,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rx.borrow().turns,
+            "speaker_0: hello there\nunknown: friend\nspeaker_0: again"
+        );
+        assert!(rx.borrow().is_final);
+        let mut provisional = Transcript::default();
+        provisional.update(response("hello", false), true).unwrap();
+        assert!(provisional.turns.is_empty());
+        assert!(!provisional.is_final);
+        assert!(
+            Transcript::default()
+                .update(response("missing words", true), true)
+                .is_err()
+        );
+        final_response.results[0].alternatives[0].transcript = "mismatch".into();
+        assert!(Transcript::default().update(final_response, true).is_err());
+        for responses in [vec![], vec![Ok(response("provisional only", false))]] {
+            let (tx, _) = watch::channel(Transcript::default());
+            assert!(
+                consume_transcripts(tokio_stream::iter(responses), tx, true)
+                    .await
+                    .is_err()
+            );
+        }
+        for status in [
+            tonic::Status::failed_precondition("disabled"),
+            tonic::Status::resource_exhausted("quota"),
+            tonic::Status::deadline_exceeded("timeout"),
+            tonic::Status::internal("worker failed"),
+        ] {
+            let (tx, _) = watch::channel(Transcript::default());
+            let expected = status.message().to_string();
+            let error = consume_transcripts(tokio_stream::iter([Err(status)]), tx, true)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(&expected));
+        }
+    }
+
+    #[test]
+    fn diarization_is_opt_in_without_word_offsets_and_has_long_deadline() {
+        for enabled in [false, true] {
+            let Some(stt::streaming_recognize_request::StreamingRequest::StreamingConfig(config)) =
+                stt_config(enabled).streaming_request
+            else {
+                panic!()
+            };
+            let config = config.config.unwrap();
+            assert_eq!(
+                config
+                    .features
+                    .as_ref()
+                    .is_some_and(|f| f.diarization_config.is_some()),
+                enabled
+            );
+            assert!(!config.features.unwrap_or_default().enable_word_time_offsets);
+        }
+        assert_eq!(deadline(true), Duration::from_secs(28_800));
+        assert_eq!(deadline(false), Duration::from_secs(300));
+        assert!(
+            Transcript::default()
+                .update(response(&"x".repeat(65_537), false), false)
+                .is_err()
+        );
+        assert!(
+            Transcript::default()
+                .update(response(&"x".repeat(65_537), false), true)
+                .is_ok()
+        );
+        assert!(
+            Transcript::default()
+                .update(response(&"x".repeat(1_048_577), false), true)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -272,7 +539,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(vec![0; 3840]).unwrap();
         assert!(tx.try_send(vec![0; 3840]).is_err());
-        let mut requests = stt_requests(rx);
+        let mut requests = stt_requests(rx, false);
         assert!(matches!(
             requests.next().await.unwrap().streaming_request,
             Some(stt::streaming_recognize_request::StreamingRequest::StreamingConfig(_))
