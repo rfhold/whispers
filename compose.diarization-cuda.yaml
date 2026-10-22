@@ -1,0 +1,31 @@
+services:
+  kyutai-stt:
+    platform: linux/arm64
+    image: kyutai-stt:diarization-cuda
+    build:
+      context: .
+      dockerfile: docker/kyutai-stt/Dockerfile.diarization-cuda
+      args:
+        I_CONFIRM_THIS_IS_NOT_A_LICENSE_VIOLATION: ${I_CONFIRM_THIS_IS_NOT_A_LICENSE_VIOLATION:?Review TorchCodec source and FFmpeg license obligations before explicit affirmation}
+    cpus: ${DIARIZATION_STT_CPUS:?Set an explicit STT CPU budget}
+    mem_limit: ${DIARIZATION_STT_MEMORY:?Set an explicit STT plus diarization RAM budget}
+    environment:
+      TOKIO_WORKER_THREADS: "2"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      NUMEXPR_NUM_THREADS: "2"
+      TMPDIR: /recordings
+    volumes:
+      - type: bind
+        source: ${DIARIZATION_MODEL_DIR:?Set the prepared Community-1 model directory}
+        target: /diarization-models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DIARIZATION_SCRATCH_DIR:?Set a dedicated quota-bounded scratch directory}
+        target: /recordings
+        read_only: false
+        bind:
+          create_host_path: false
