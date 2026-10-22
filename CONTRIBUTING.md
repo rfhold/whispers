@@ -56,6 +56,63 @@ Images contain no model weights; ordinary service startup verifies local artifac
 Cargo and uv fetch Moshi from the same full upstream Git revision during builds.
 The Dockerfiles include dependency-only import assertions; these checks download no models.
 
+## Optional diarization package
+
+The [CPU diarization guide](README.md#optional-cpu-speaker-diarization) describes the separate image and required operator budgets.
+Use Linux x86-64, CPython 3.11, and the worker's separate frozen CPU lock.
+Do not reuse the TTS Python environment or imply ARM64 CPU support.
+The [worker guide](services/pyannote-diarization/README.md) owns preparation, dependency pins, licenses, and mock-only checks.
+No model preparation or inference belongs in ordinary builds or tests.
+
+Check the overlay without startup, downloads, or directory creation:
+
+```bash
+DIARIZATION_MODEL_DIR=/srv/whispers-models/community-1 \
+DIARIZATION_SCRATCH_DIR=/srv/whispers-scratch \
+DIARIZATION_STT_CPUS=2 DIARIZATION_STT_MEMORY=32g \
+docker compose -f compose.cpu.yaml -f compose.diarization-cpu.yaml config --quiet
+```
+
+These synthetic values test interpolation only; they establish no capacity requirement or operational recommendation.
+The overlay changes only STT; the original four Compose configuration checks below remain necessary.
+
+After separate approval for dependency downloads, build from the repository root:
+
+```bash
+docker build --platform linux/amd64 -f docker/kyutai-stt/Dockerfile.diarization-cpu -t kyutai-stt:diarization-cpu .
+```
+
+Both optional Dockerfiles run native import and version checks in their final runtime stages.
+Those checks load no model weights and allocate no GPU tensors.
+A successful build does not establish target GPU readiness, real inference, four-hour capacity, or deployed readiness.
+Target inference requires explicit model preparation and separate approval.
+
+The [ARM64 CUDA candidate](README.md#optional-arm64-cuda-diarization-candidate) uses its separate frozen source definition.
+Its native build and imports remain unverified on Linux ARM64.
+The [worker source-build guide](services/pyannote-diarization/README.md#arm64-torchcodec-source-build) owns dependency pins and the two-stage sync procedure.
+Before any build, review TorchCodec source and the image's FFmpeg license/configuration obligations.
+Only after that review, explicitly supply `I_CONFIRM_THIS_IS_NOT_A_LICENSE_VIOLATION=1` through the operator environment.
+The Dockerfile accepts no default affirmation.
+
+With all required variables set, check the CUDA overlay without startup:
+
+```bash
+docker compose -f compose.cuda.yaml -f compose.diarization-cuda.yaml config --quiet
+```
+
+After separate approval for dependency downloads and native compilation, build from the repository root:
+
+```bash
+docker build --platform linux/arm64 \
+  --build-arg I_CONFIRM_THIS_IS_NOT_A_LICENSE_VIOLATION \
+  -f docker/kyutai-stt/Dockerfile.diarization-cuda -t kyutai-stt:diarization-cuda .
+```
+
+The build argument forwards the operator's explicit environment value; the command supplies no automatic affirmation.
+The recipe uses CUDA development tooling, CPython 3.11.14 headers, and matching Ubuntu FFmpeg development/runtime libraries.
+No build stage downloads model weights or performs inference.
+The [STT contract](services/kyutai-stt/README.md#opt-in-cpu-diarization) defines limits, response semantics, cancellation, and failure behavior.
+
 ## Generate protocol code
 
 The vendored sources under `proto/` define wire contracts.

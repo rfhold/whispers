@@ -103,6 +103,120 @@ Both backends admit one session; the router's higher concurrency limit does not 
 See each backend's API contract for additional validation and lifecycle restrictions.
 Ordinary tests use fixtures, not this stack; the CPU stack provides no latency or real-time guarantee.
 
+## Optional CPU speaker diarization
+
+[compose.diarization-cpu.yaml](compose.diarization-cpu.yaml) extends only STT in the real CPU stack.
+It uses a separate `kyutai-stt:diarization-cpu` image and an explicit opt-in configuration.
+Plain requests retain the 60-second audio limit; default images and stacks retain their current behavior.
+The child runs Community-1 locally after audio input ends.
+Final word labels identify speakers within one recording, not people across recordings.
+Labels use approximate ASR emission alignment, not acoustic word alignment.
+The public response includes no word times, confidence scores, or multi-voice synthesis.
+
+Read the [STT integration contract](services/kyutai-stt/README.md#opt-in-cpu-diarization) before use.
+The [worker guide](services/pyannote-diarization/README.md) owns dependency details, gated model preparation, artifact validation, and model attribution.
+Community-1 uses CC-BY-4.0; the CPU stack's separate voice restriction still applies.
+Prepare its pinned artifacts explicitly outside the repository before startup.
+No build stage or normal startup downloads model weights.
+
+This overlay targets **Linux x86-64 (`linux/amd64`), CPython 3.11, and CPU only**.
+It does not support ARM64 CPU or the CUDA stack.
+See the worker guide for the current ARM64 TorchCodec dependency boundary.
+The four-hour input limit does not establish four-hour capacity.
+Stock Pyannote decodes complete audio and uses global clustering with potentially quadratic RAM growth.
+Native imports, real inference, four-hour capacity, and GPU execution require separate target validation.
+Production infrastructure does not enable diarization.
+
+Provide these required environment variables through your operator environment:
+
+| Variable | Requirement |
+| --- | --- |
+| `DIARIZATION_MODEL_DIR` | Absolute path to the prepared, immutable Community-1 artifact tree; read-only mount at `/diarization-models` |
+| `DIARIZATION_SCRATCH_DIR` | Absolute path to a dedicated quota-bounded disk directory; writable mount at `/recordings` |
+| `DIARIZATION_STT_CPUS` | Explicit CPU budget for STT and its child |
+| `DIARIZATION_STT_MEMORY` | Explicit combined STT and child RAM cap, based on workload measurements |
+
+Both directories must exist before startup; Compose refuses absent paths.
+UID/GID 65532 needs model read access and scratch write access.
+The overlay preserves the Kyutai model mount, private network, read-only root filesystem, PID cap, init, and cancellation grace period.
+It leaves the router and TTS unchanged.
+Two-thread OpenMP, BLAS, and Tokio limits reduce thread pressure; they do not establish capacity.
+
+Use a filesystem quota or a dedicated filesystem with an operator-controlled free-space budget.
+A bind mount alone provides no disk quota.
+Four hours of mono PCM16 at 24 kHz consumes **691,200,000 bytes per admitted session**, before other files.
+Reserve additional disk space for the 16 MiB child output, atomic output staging, native temporary files, and filesystem overhead.
+Reserve separate space for model snapshots and preparation caches.
+Compose sets `TMPDIR=/recordings` as the service-level disk path.
+The integration requires the parent to override the child's `TMPDIR`, `TMP`, and `TEMP` with its private session directory before spawn.
+This keeps native temporary files within the parent's cleanup boundary and off the inherited 16 MiB `/tmp` tmpfs.
+The parent removes its private session directory after success, failure, or cancellation.
+A process crash or power loss can leave stale owned session directories.
+After all sessions stop, inspect stale directories before operator cleanup.
+Do not delete unknown scratch entries.
+The demo also needs its own quota-bounded local scratch directory outside the repository.
+
+After license review, artifact preparation, and resource checks:
+
+```bash
+docker compose -f compose.cpu.yaml -f compose.diarization-cpu.yaml config --quiet
+docker compose -f compose.cpu.yaml -f compose.diarization-cpu.yaml build kyutai-stt
+docker compose -f compose.cpu.yaml -f compose.diarization-cpu.yaml up --wait --wait-timeout 900
+docker compose -f compose.cpu.yaml -f compose.diarization-cpu.yaml down
+```
+
+Use the [live speech demo](examples/live-speech/README.md) with the explicit local endpoint:
+
+```bash
+cargo run --manifest-path examples/live-speech/Cargo.toml --release -- \
+  --endpoint http://127.0.0.1:50051 \
+  --diarization --duration 14400 --scratch-dir /absolute/quota-bounded/demo-scratch
+```
+
+Choose a duration no greater than 14,400 seconds.
+The demo's default remote endpoint does not imply deployed diarization support.
+Space ends audio input and starts finalization; Q or Ctrl-C cancels.
+N cancels the current round before a new round.
+Interim text remains provisional until the final cumulative response supplies recording-local labels.
+The final cumulative message has a **4 MiB cap**; overflow fails explicitly rather than truncates or emits partial success.
+
+## Optional ARM64 CUDA diarization candidate
+
+[compose.diarization-cuda.yaml](compose.diarization-cuda.yaml) extends only STT in the [ARM64 CUDA stack](#optional-arm64-sbsa-cuda-backends).
+It selects `kyutai-stt:diarization-cuda` and [the CUDA diarization configuration](config/kyutai-stt-diarization-cuda.toml).
+Use it with `compose.cuda.yaml`, never the CPU stack.
+The native ARM64 build, native imports, and GPU inference remain unverified.
+This candidate provides no four-hour, latency, RAM, or shared-VRAM capacity guarantee.
+
+The [worker source-build guide](services/pyannote-diarization/README.md#arm64-torchcodec-source-build) defines the frozen environment and upstream source pin.
+TorchCodec 0.8.1 lacks a compatible ARM64 wheel; the candidate compiles unmodified upstream source instead.
+The build selects CPU-only TorchCodec with `ENABLE_CUDA=0`; Pyannote and Torch still select CUDA for diarization.
+The worker supplies waveform input and needs no NVDEC video decoder.
+Neither STT nor its child falls back to CPU.
+
+The overlay requires the [same model, scratch, CPU, and RAM variables](#optional-cpu-speaker-diarization) as the CPU overlay.
+It also requires `I_CONFIRM_THIS_IS_NOT_A_LICENSE_VIOLATION` as an explicit build argument, without a default.
+Before affirmation, review the pinned TorchCodec source, the image's FFmpeg configuration, and the intended distribution license obligations.
+Only after that review, supply the value `1` through your operator environment.
+Neither the Dockerfile nor Compose automatically affirms this guard.
+Model gated-access acceptance remains a separate operator action.
+
+After host checks, license review, explicit affirmation, artifact preparation, and resource checks:
+
+```bash
+docker compose -f compose.cuda.yaml -f compose.diarization-cuda.yaml config --quiet
+docker compose -f compose.cuda.yaml -f compose.diarization-cuda.yaml build kyutai-stt
+docker compose -f compose.cuda.yaml -f compose.diarization-cuda.yaml up --wait --wait-timeout 900
+docker compose -f compose.cuda.yaml -f compose.diarization-cuda.yaml down
+```
+
+The overlay retains the base STT GPU reservation and `STT_GPU_DEVICE_ID` selection.
+The default physical device remains GPU `0`; the service sees it as `cuda:0`.
+The STT process and child use that same GPU; the reservation provides no additional or exclusive VRAM.
+Router and TTS configurations remain unchanged.
+The CPU guide's disk bounds, private-session cleanup requirement, demo controls, and approximate final speaker-label semantics also apply here.
+Production infrastructure does not enable this candidate.
+
 ## Optional ARM64 SBSA CUDA backends
 
 **License restriction: the selected Expresso Happy voice uses CC BY-NC 4.0, for non-commercial use only.**
@@ -232,6 +346,7 @@ Gateway TLS does not add application authentication; backend connections use pri
 | [crates/kyutai-tts-server/](crates/kyutai-tts-server/) | TTS adapter and isolated Python worker lifecycle |
 | [services/kyutai-stt/](services/kyutai-stt/README.md) | STT model manifest, pinned Moshi dependency, provenance, and preparation |
 | [services/kyutai-tts/](services/kyutai-tts/README.md) | TTS Python worker, artifact pins, dependency locks, licenses, and tests |
+| [services/pyannote-diarization/](services/pyannote-diarization/README.md) | Optional Community-1 child, explicit preparation, CPU lock, and attribution |
 | [proto/](proto/README.md) | Vendored upstream contracts and provenance |
 | `config/local.yaml` | Local routes and limits |
 | `Dockerfile` | Separate router runtime and test fixture images |
@@ -239,6 +354,8 @@ Gateway TLS does not add application authentication; backend connections use pri
 | `compose.yaml` | Router-only default and optional fixture services |
 | [compose.cpu.yaml](compose.cpu.yaml) | Optional real CPU backends through [config/cpu.yaml](config/cpu.yaml) |
 | [compose.cuda.yaml](compose.cuda.yaml) | Optional ARM64 SBSA CUDA backends through [config/cuda.yaml](config/cuda.yaml) |
+| [compose.diarization-cpu.yaml](compose.diarization-cpu.yaml) | Opt-in Linux x86-64 Community-1 child overlay for the CPU stack |
+| [compose.diarization-cuda.yaml](compose.diarization-cuda.yaml) | Optional ARM64 CUDA Community-1 source-build candidate overlay |
 | `scripts/` | Reproducible protocol generation and isolated container test |
 | [infra/pulumi/](infra/pulumi/) | Three independent projects: router, STT, and TTS |
 
