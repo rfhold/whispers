@@ -75,6 +75,25 @@ pub struct Config {
     pub max_audio_seconds: u32,
     pub request_timeout_seconds: u64,
     pub startup_timeout_seconds: u64,
+    pub diarization: Option<DiarizationConfig>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiarizationConfig {
+    pub python: PathBuf,
+    pub worker_path: PathBuf,
+    pub model_dir: PathBuf,
+    pub scratch_dir: PathBuf,
+    pub device: Device,
+    pub max_audio_seconds: u32,
+    pub finalization_timeout_seconds: u64,
+}
+
+impl DiarizationConfig {
+    pub fn max_audio_bytes(&self) -> usize {
+        self.max_audio_seconds as usize * 48_000
+    }
 }
 
 impl Config {
@@ -87,13 +106,30 @@ impl Config {
             "max_audio_seconds must be 1..300"
         );
         anyhow::ensure!(
-            (1..=3600).contains(&config.request_timeout_seconds),
-            "request timeout must be 1..3600 seconds"
+            (1..=28_800).contains(&config.request_timeout_seconds),
+            "request timeout must be 1..28800 seconds"
         );
         anyhow::ensure!(
             (1..=3600).contains(&config.startup_timeout_seconds),
             "startup timeout must be 1..3600 seconds"
         );
+        if let Some(d) = &config.diarization {
+            anyhow::ensure!(
+                (1..=14_400).contains(&d.max_audio_seconds),
+                "diarization audio limit must be 1..14400"
+            );
+            anyhow::ensure!(
+                (1..=14_400).contains(&d.finalization_timeout_seconds),
+                "diarization timeout must be 1..14400"
+            );
+            anyhow::ensure!(d.scratch_dir.is_absolute(), "scratch_dir must be absolute");
+            anyhow::ensure!(
+                !d.python.as_os_str().is_empty()
+                    && !d.worker_path.as_os_str().is_empty()
+                    && !d.model_dir.as_os_str().is_empty(),
+                "diarization paths required"
+            );
+        }
         Ok(config)
     }
 

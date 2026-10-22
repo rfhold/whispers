@@ -18,7 +18,7 @@ pub enum Command {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Reply {
     Ready,
-    Words(Vec<String>),
+    Words(Vec<crate::ports::Event>),
 }
 
 pub fn run(dir: &Path, selection: crate::config::Device) -> Result<()> {
@@ -50,18 +50,28 @@ pub fn run(dir: &Path, selection: crate::config::Device) -> Result<()> {
     let tokenizer =
         sentencepiece::SentencePieceProcessor::open(dir.join("tokenizer_en_audio_4000.model"))?;
     let mut state = moshi::asr::State::new(1, 32, 0.0, mimi, lm)?;
-    let step = |state: &mut moshi::asr::State, pcm: Vec<f32>| -> Result<Vec<String>> {
+    let step = |state: &mut moshi::asr::State, pcm: Vec<f32>| -> Result<Vec<crate::ports::Event>> {
         anyhow::ensure!(pcm.len() == FRAME_SAMPLES, "invalid native PCM frame");
         let pcm = Tensor::from_vec(pcm, (1, 1, FRAME_SAMPLES), &device)?;
         state
             .step_pcm(pcm, conditions.as_ref(), &().into(), |_, _, _| ())?
             .into_iter()
             .filter_map(|msg| match msg {
-                moshi::asr::AsrMsg::Word { tokens, .. } => Some(
+                moshi::asr::AsrMsg::Word {
+                    tokens, start_time, ..
+                } => Some(
                     tokenizer
                         .decode_piece_ids(&tokens)
-                        .context("decode text tokens"),
+                        .context("decode text tokens")
+                        .map(|text| crate::ports::Event::Word {
+                            text,
+                            tokens,
+                            start_time,
+                        }),
                 ),
+                moshi::asr::AsrMsg::EndWord { stop_time, .. } => {
+                    Some(Ok(crate::ports::Event::EndWord { stop_time }))
+                }
                 _ => None,
             })
             .collect()
@@ -99,4 +109,22 @@ fn send(output: &mut impl Write, reply: &Reply) -> Result<()> {
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn upstream_kv_cache_rolls_beyond_model_sequence_length_without_reset() {
+        let cfg: moshi::lm::Config = toml::from_str(include_str!(
+            "../../../../services/kyutai-stt/model/lm.toml"
+        ))
+        .unwrap();
+        let mut cache = moshi::kv_cache::KvCache::new(2, cfg.transformer.context);
+        let value =
+            candle::Tensor::zeros((1, 1, 1, 1), candle::DType::F32, &candle::Device::Cpu).unwrap();
+        for _ in 0..=cfg.transformer.max_seq_len {
+            let (key, _) = cache.append(&value, &value).unwrap();
+            assert!(key.dim(2).unwrap() <= cfg.transformer.context);
+        }
+    }
 }

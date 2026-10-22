@@ -10,6 +10,7 @@ default = []
 cuda = ["candle/cuda", "candle-nn/cuda", "moshi/cuda"]
 
 [dependencies]
+prost.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 candle = { package = "candle-core", version = "=0.9.1", default-features = false }
@@ -39,6 +40,3 @@ whispers-proto = { path = "../whispers-proto" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-
-[dev-dependencies]
-prost.workspace = true

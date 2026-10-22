@@ -37,7 +37,7 @@ impl Worker {
         Ok(serde_json::from_slice(&line)?)
     }
 
-    async fn command(&mut self, command: Command) -> anyhow::Result<Vec<String>> {
+    async fn command(&mut self, command: Command) -> anyhow::Result<Vec<crate::ports::Event>> {
         let mut data = serde_json::to_vec(&command)?;
         data.push(b'\n');
         self.input.write_all(&data).await?;
@@ -169,6 +169,18 @@ impl Inference for ProcessInference {
     }
 
     async fn frame(&self, pcm: Vec<f32>) -> Result<Vec<String>, Status> {
+        Ok(self
+            .events(pcm)
+            .await?
+            .into_iter()
+            .filter_map(|event| match event {
+                crate::ports::Event::Word { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn events(&self, pcm: Vec<f32>) -> Result<Vec<crate::ports::Event>, Status> {
         let mut worker = self.worker.lock().await;
         worker
             .as_mut()

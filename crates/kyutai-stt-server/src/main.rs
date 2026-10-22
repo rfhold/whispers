@@ -128,7 +128,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let tasks = app.tasks.clone();
             let service = SpeechServer::new(Grpc { app: app.clone() })
                 .max_decoding_message_size(config.max_audio_bytes() + 65_536)
-                .max_encoding_message_size(131_072);
+                .max_encoding_message_size(4_194_304);
             tracing::info!(address = %config.listen, device = %config.device, "model ready; native gRPC listener starts");
             let services = tonic::service::Routes::new(health_service).add_service(service);
             let result = kyutai_stt_server::runtime::serve(listener, app, services).await;

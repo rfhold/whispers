@@ -178,7 +178,22 @@ impl Speech for Grpc {
                 "first request must contain config, not audio",
             ));
         };
-        validate_config(config.config.as_ref(), &self.app.config.model_id)?;
+        let mut recognition = config.config.clone();
+        let diarization = recognition
+            .as_mut()
+            .and_then(|c| c.features.as_mut())
+            .and_then(|f| f.diarization_config.take());
+        if let Some(d) = &diarization {
+            if d.min_speaker_count != 0 || d.max_speaker_count != 0 {
+                return Err(Status::invalid_argument(
+                    "speaker count constraints unsupported",
+                ));
+            }
+            if self.app.config.diarization.is_none() {
+                return Err(Status::invalid_argument("diarization disabled"));
+            }
+        }
+        validate_config(recognition.as_ref(), &self.app.config.model_id)?;
         if config.config_mask.is_some() {
             return Err(Status::invalid_argument("config_mask unsupported"));
         }
@@ -210,30 +225,49 @@ impl Speech for Grpc {
                 )),
             }
         });
-        let output = self.app.start(
-            Box::pin(input),
-            admission
-                .end
-                .saturating_duration_since(tokio::time::Instant::now()),
-            features.interim_results,
-            admission.permit,
-        );
-        let stream = tokio_stream::wrappers::ReceiverStream::new(output).map(|result| {
-            result
-                .map_err(Status::from)
-                .map(|(text, is_final)| stt::StreamingRecognizeResponse {
-                    results: vec![stt::StreamingRecognitionResult {
-                        alternatives: vec![stt::SpeechRecognitionAlternative {
-                            transcript: text,
+        let timeout = admission
+            .end
+            .saturating_duration_since(tokio::time::Instant::now());
+        let stream: Pin<
+            Box<dyn Stream<Item = Result<stt::StreamingRecognizeResponse, Status>> + Send>,
+        > = if diarization.is_some() {
+            let output = self.app.start_diarization(
+                Box::pin(input),
+                timeout,
+                features.interim_results,
+                admission.permit,
+            );
+            Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(output)
+                    .map(|result| result.map(|r| r.response()).map_err(Status::from)),
+            )
+        } else {
+            let output = self.app.start(
+                Box::pin(input),
+                admission
+                    .end
+                    .saturating_duration_since(tokio::time::Instant::now()),
+                features.interim_results,
+                admission.permit,
+            );
+            let stream = tokio_stream::wrappers::ReceiverStream::new(output).map(|result| {
+                result.map_err(Status::from).map(|(text, is_final)| {
+                    stt::StreamingRecognizeResponse {
+                        results: vec![stt::StreamingRecognitionResult {
+                            alternatives: vec![stt::SpeechRecognitionAlternative {
+                                transcript: text,
+                                ..Default::default()
+                            }],
+                            is_final,
                             ..Default::default()
                         }],
-                        is_final,
                         ..Default::default()
-                    }],
-                    ..Default::default()
+                    }
                 })
-        });
-        let mut response = Response::new(Box::pin(stream) as Self::StreamingRecognizeStream);
+            });
+            Box::pin(stream)
+        };
+        let mut response = Response::new(stream);
         continuity(&mut response, &metadata);
         Ok(response)
     }

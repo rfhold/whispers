@@ -10,6 +10,39 @@ use crate::{
     ports::{DRAIN_FRAMES, FRAME_BYTES, FRAME_SAMPLES, Inference},
 };
 
+pub struct Diarized {
+    pub text: String,
+    pub is_final: bool,
+    pub words: Vec<(String, String)>,
+}
+
+impl Diarized {
+    pub fn response(&self) -> whispers_proto::stt::StreamingRecognizeResponse {
+        use whispers_proto::stt;
+        stt::StreamingRecognizeResponse {
+            results: vec![stt::StreamingRecognitionResult {
+                alternatives: vec![stt::SpeechRecognitionAlternative {
+                    transcript: self.text.clone(),
+                    words: self
+                        .words
+                        .iter()
+                        .cloned()
+                        .map(|(word, speaker_label)| stt::WordInfo {
+                            word,
+                            speaker_label,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                is_final: self.is_final,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+}
+
 pub type Audio = Pin<Box<dyn Stream<Item = Result<Vec<u8>, Status>> + Send>>;
 
 #[derive(Clone)]
@@ -68,6 +101,178 @@ impl Application {
             drop(permit);
         });
         rx
+    }
+
+    pub fn start_diarization(
+        &self,
+        input: Audio,
+        timeout: Duration,
+        interim: bool,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> mpsc::Receiver<Result<Diarized, Status>> {
+        let (tx, rx) = mpsc::channel(8);
+        let app = self.clone();
+        let end = tokio::time::Instant::now() + timeout;
+        self.tasks.spawn(async move {
+            let mut session = None;
+            let mut result = tokio::select! {
+                biased;
+                result = tokio::time::timeout_at(end, app.diarize(input, interim, &tx, &mut session)) => result.unwrap_or_else(|_| Err(Status::deadline_exceeded("recognition deadline exceeded"))),
+                _ = tx.closed() => Err(Status::cancelled("recognition cancelled")),
+                _ = app.shutdown.cancelled() => Err(Status::unavailable("server shutting down")),
+            };
+            if let Some(session) = session.as_mut()
+                && let Err(error) = session.cleanup().await {
+                // Failed cleanup must not admit another recording over retained resources.
+                app.shutdown.cancel();
+                result = Err(error);
+            }
+            app.engine.release(result.is_err()).await;
+            let result = match result {
+                Ok((response, finalization_end)) => {
+                    let delivery_end = end.min(finalization_end);
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(delivery_end) => Err(Status::deadline_exceeded("final response deadline exceeded")),
+                        _ = tx.closed() => Err(Status::cancelled("response closed")),
+                        _ = app.shutdown.cancelled() => Err(Status::unavailable("server shutting down")),
+                        result = tx.send(Ok(response)) => result.map_err(|_| Status::cancelled("response closed")),
+                    }
+                }
+                Err(status) => Err(status),
+            };
+            // Interim responses leave this terminal-error slot free until cleanup succeeds.
+            if let Err(status) = result { let _ = tx.try_send(Err(status)); }
+            drop(permit);
+        });
+        rx
+    }
+
+    async fn diarize(
+        &self,
+        mut input: Audio,
+        interim: bool,
+        output: &mpsc::Sender<Result<Diarized, Status>>,
+        session: &mut Option<crate::diarization::Session>,
+    ) -> Result<(Diarized, tokio::time::Instant), Status> {
+        use crate::diarization::{MAX_EVENTS, MAX_TRANSCRIPT};
+        let config = self
+            .config
+            .diarization
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("diarization disabled"))?;
+        *session = Some(crate::diarization::Session::new(config)?);
+        let recording = session.as_mut().unwrap();
+        self.engine.begin().await?;
+        let mut budget = crate::diarization::AudioBudget::new(config);
+        let mut framer = Framer::default();
+        let mut text = String::new();
+        let mut events = vec![];
+        let mut event_bytes = 0usize;
+        while let Some(chunk) = input.next().await {
+            let chunk = chunk?;
+            budget.push(chunk.len())?;
+            recording.write(&chunk).await?;
+            for frame in framer.push(&chunk) {
+                self.diarization_step(frame, &mut events, &mut text, &mut event_bytes)
+                    .await?;
+            }
+            if interim {
+                let mut slots = output
+                    .reserve_many(2)
+                    .await
+                    .map_err(|_| Status::cancelled("response closed"))?;
+                slots.next().unwrap().send(Ok(Diarized {
+                    text: text.clone(),
+                    is_final: false,
+                    words: vec![],
+                }));
+            }
+        }
+        if budget.bytes() == 0 {
+            return Err(Status::invalid_argument("audio must not be empty"));
+        }
+        let finalization_end =
+            tokio::time::Instant::now() + Duration::from_secs(config.finalization_timeout_seconds);
+        tokio::time::timeout_at(finalization_end, async {
+            if let Some(frame) = framer.finish()? {
+                self.diarization_step(frame, &mut events, &mut text, &mut event_bytes)
+                    .await?;
+            }
+            for _ in 0..DRAIN_FRAMES {
+                self.diarization_step(
+                    vec![0.; FRAME_SAMPLES],
+                    &mut events,
+                    &mut text,
+                    &mut event_bytes,
+                )
+                .await?;
+            }
+            debug_assert!(events.len() <= MAX_EVENTS && text.len() <= MAX_TRANSCRIPT);
+            let duration = budget.bytes() as f64 / 48_000.0;
+            let segments = recording.run(config, duration).await?;
+            tokio::task::yield_now().await;
+            let words = crate::diarization::words(&events, &segments, duration).await?;
+            tokio::task::yield_now().await;
+            let result = Diarized {
+                text,
+                is_final: true,
+                words,
+            };
+            // Validate the complete cumulative wire response, including protobuf overhead.
+            use prost::Message;
+            if result.response().encoded_len() > crate::diarization::MAX_RESPONSE {
+                return Err(Status::resource_exhausted(
+                    "final response size limit exceeded",
+                ));
+            }
+            Ok((result, finalization_end))
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("diarization finalization deadline exceeded"))?
+    }
+
+    async fn diarization_step(
+        &self,
+        pcm: Vec<f32>,
+        events: &mut Vec<crate::ports::Event>,
+        text: &mut String,
+        event_bytes: &mut usize,
+    ) -> Result<(), Status> {
+        let next = self.engine.events(pcm).await?;
+        for event in &next {
+            let size = match event {
+                crate::ports::Event::Word { text, tokens, .. } => text
+                    .len()
+                    .saturating_add(tokens.len().saturating_mul(4))
+                    .saturating_add(64),
+                crate::ports::Event::EndWord { .. } => 16,
+            };
+            *event_bytes = event_bytes.saturating_add(size);
+            if *event_bytes > 16_777_216 {
+                return Err(Status::resource_exhausted(
+                    "recognition event storage limit exceeded",
+                ));
+            }
+        }
+        if events.len().saturating_add(next.len()) > crate::diarization::MAX_EVENTS {
+            return Err(Status::resource_exhausted(
+                "recognition event limit exceeded",
+            ));
+        }
+        for event in &next {
+            if let crate::ports::Event::Word { text: word, .. } = event {
+                if !text.is_empty() && !word.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(word);
+                if text.len() > crate::diarization::MAX_TRANSCRIPT {
+                    return Err(Status::resource_exhausted("transcript size limit exceeded"));
+                }
+            }
+        }
+        events.extend(next);
+        Ok(())
     }
 
     async fn recognize(

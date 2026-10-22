@@ -34,6 +34,32 @@ Preserve upstream copyright and other required notices supplied with the artifac
 Identify any modifications; checksum verification does not satisfy attribution requirements.
 See [model redistribution terms](../../THIRD_PARTY_NOTICES.md#models-and-voice-assets).
 
+## Optional Community-1 child
+
+The opt-in CPU variant uses unmodified `pyannote.audio` 4.0.4 through a separate Python child.
+Its [worker guide](../pyannote-diarization/README.md) records exact CPU dependency pins and the platform boundary.
+The frozen CPU lock targets Linux x86-64 with CPython 3.11, Torch 2.8 CPU, and TorchCodec 0.7.
+The runtime supplies Debian Bookworm FFmpeg shared libraries; no model artifacts enter the image.
+
+The pyannote team authors [Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1/tree/3533c8cf8e369892e6b79ff1bf80f7b0286a54ee).
+The pinned revision is `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee`; its model terms are CC-BY-4.0.
+The [artifact inventory](../pyannote-diarization/artifacts.py) pins exact contents, byte counts, and hashes.
+Explicit preparation retains upstream model cards, component provenance, [attribution](../pyannote-diarization/ATTRIBUTION.md), and the [CC-BY-4.0 terms](../pyannote-diarization/licenses/CC-BY-4.0.txt).
+Preparation changes neither weights nor upstream configuration.
+Gated model access requires separate operator acceptance; package installation grants no model access.
+Upstream Pyannote Python code uses MIT; original worker code uses the repository's Apache-2.0 license.
+The root [third-party notices](../../THIRD_PARTY_NOTICES.md) describe separate distribution obligations.
+
+The separate CUDA candidate uses Torch 2.9.1+cu128, TorchAudio 2.9.1, and TorchCodec 0.8.1 from unmodified upstream source.
+Its frozen lock pins TorchCodec commit `c47b7dfe05aec660938437febc2055e6caedca5b` from `https://github.com/meta-pytorch/torchcodec.git`.
+The [worker source-build guide](../pyannote-diarization/README.md#arm64-torchcodec-source-build) records source metadata, exact build tools, and generic Linux upstream support limits.
+TorchCodec source uses BSD-3-Clause; FFmpeg obligations remain separate.
+The Dockerfile requires operator license affirmation before compilation against local FFmpeg.
+It selects CPU-only TorchCodec, not a GPU video decoder; Pyannote still selects explicit CUDA inference.
+The development and runtime images use the NVIDIA pins below, with Ubuntu 24.04 FFmpeg 6 shared libraries.
+Managed Python 3.11.14 supplies its headers and libraries; both builder and runtime retain the same `/opt/python` tree.
+Native ARM64 compilation, imports, inference, and capacity remain unverified.
+
 ## Google protocol snapshot
 
 Both model services use the root `crates/whispers-proto/src` snapshot, including generated clients, servers, and the reflection descriptor.

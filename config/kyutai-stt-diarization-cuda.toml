@@ -1,0 +1,16 @@
+listen = "0.0.0.0:50051"
+model_id = "kyutai-stt-2.6b-en"
+model_dir = "/models"
+device = "cuda:0"
+max_audio_seconds = 60
+request_timeout_seconds = 28800
+startup_timeout_seconds = 300
+
+[diarization]
+python = "/opt/diarization/.venv/bin/python"
+worker_path = "/opt/diarization/worker.py"
+model_dir = "/diarization-models"
+scratch_dir = "/recordings"
+device = "cuda:0"
+max_audio_seconds = 14400
+finalization_timeout_seconds = 14400

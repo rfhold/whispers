@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod support;
+
 use std::{
     sync::{
         Arc,
@@ -65,6 +68,18 @@ impl Inference for Fake {
             _ => vec![],
         })
     }
+    async fn events(&self, pcm: Vec<f32>) -> Result<Vec<kyutai_stt_server::ports::Event>, Error> {
+        Ok(self
+            .frame(pcm)
+            .await?
+            .into_iter()
+            .map(|text| kyutai_stt_server::ports::Event::Word {
+                text,
+                tokens: vec![7],
+                start_time: 0.0,
+            })
+            .collect())
+    }
     async fn release(&self, cancel: bool) {
         if cancel {
             self.cancellations.fetch_add(1, Ordering::SeqCst);
@@ -94,6 +109,13 @@ impl Harness {
     }
 
     async fn with_engine(engine: Arc<Fake>) -> Self {
+        Self::with_diarization(engine, None).await
+    }
+
+    async fn with_diarization(
+        engine: Arc<Fake>,
+        diarization: Option<kyutai_stt_server::config::DiarizationConfig>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Application::new(
@@ -105,6 +127,7 @@ impl Harness {
                 max_audio_seconds: 1,
                 request_timeout_seconds: 2,
                 startup_timeout_seconds: 2,
+                diarization,
             },
             engine.clone(),
         );
@@ -172,6 +195,98 @@ fn initial() -> stt::StreamingRecognizeRequest {
         ),
         ..Default::default()
     }
+}
+
+fn diarized_initial(features: stt::RecognitionFeatures) -> stt::StreamingRecognizeRequest {
+    let mut request = initial();
+    if let Some(stt::streaming_recognize_request::StreamingRequest::StreamingConfig(config)) =
+        request.streaming_request.as_mut()
+    {
+        config.config.as_mut().unwrap().features = Some(features);
+    }
+    request
+}
+
+#[tokio::test]
+async fn diarization_is_streaming_opt_in_and_rejects_unsupported_features() {
+    let storage = support::Storage::new(
+        "printf '%s\\n' '{\"start\":0,\"end\":0.08,\"speaker\":\"S1\"}' > \"$6\"\n",
+    );
+    let features = stt::RecognitionFeatures {
+        diarization_config: Some(stt::SpeakerDiarizationConfig::default()),
+        ..Default::default()
+    };
+    let mut disabled = Harness::new(false).await;
+    assert_eq!(
+        disabled
+            .client
+            .streaming_recognize(tokio_stream::iter(vec![diarized_initial(features.clone())]))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    disabled.close().await;
+    let mut h = Harness::with_diarization(Arc::new(Fake::default()), Some(storage.config())).await;
+    for unsupported in [
+        stt::RecognitionFeatures {
+            diarization_config: Some(stt::SpeakerDiarizationConfig {
+                min_speaker_count: 1,
+                max_speaker_count: 0,
+            }),
+            ..Default::default()
+        },
+        stt::RecognitionFeatures {
+            enable_word_time_offsets: true,
+            ..features.clone()
+        },
+        stt::RecognitionFeatures {
+            enable_word_confidence: true,
+            ..features.clone()
+        },
+    ] {
+        assert_eq!(
+            h.client
+                .streaming_recognize(tokio_stream::iter(vec![diarized_initial(unsupported)]))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    let mut unary_request = unary();
+    unary_request.config.as_mut().unwrap().features = Some(features.clone());
+    assert_eq!(
+        h.client.recognize(unary_request).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let mut response = h
+        .client
+        .streaming_recognize(tokio_stream::iter(vec![
+            diarized_initial(features),
+            audio(vec![0; 3840]),
+        ]))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut finals = 0;
+    while let Some(response) = response.message().await.unwrap() {
+        for result in response.results {
+            if result.is_final {
+                finals += 1;
+                assert_eq!(result.alternatives[0].transcript, "test drain");
+                assert_eq!(result.alternatives[0].words.len(), 2);
+                for word in &result.alternatives[0].words {
+                    assert_eq!(word.speaker_label, "S1");
+                    assert!(word.start_offset.is_none());
+                    assert!(word.end_offset.is_none());
+                }
+            }
+        }
+    }
+    assert_eq!(finals, 1);
+    h.close().await;
+    assert!(storage.empty());
 }
 
 fn audio(bytes: Vec<u8>) -> stt::StreamingRecognizeRequest {
@@ -761,6 +876,7 @@ async fn response_backpressure_preserves_terminal_deadline_error() {
         max_audio_seconds: 1,
         request_timeout_seconds: 1,
         startup_timeout_seconds: 1,
+        diarization: None,
     };
     let app = Application::new(config, engine);
     let permit = app.admit().unwrap();
