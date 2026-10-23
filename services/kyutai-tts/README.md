@@ -10,7 +10,12 @@ Streaming requires configuration first, then text. Partial words, spaces, and th
 
 Default limits are 5,000 text bytes, 120 audio seconds, 2,000 generation steps, four inference threads, 600 seconds to load, and a 300-second whole-session deadline. Header admission, capacity-aware HTTP/2, bounded 64 KiB IPC, two queued audio frames, and one worker frame per command prevent unbounded work. Deadlines include headers and complete response bodies, with gRPC status/trailers. Failure, cancellation, malformed IPC, or timeout during inference kills and reaps the worker; the service becomes not ready and requires restart. An idle request deadline does not invalidate a clean loaded model. Transport shutdown is bounded to five seconds.
 
-Lifecycle logs are JSON without text, audio, arbitrary metadata, or upstream exception details. W3C version-00 `traceparent` correlation is supported; authorization and baggage are not forwarded. This backend has no authentication, TLS, OTel exporter, or metrics endpoint.
+Lifecycle logs use JSON without text, audio, arbitrary metadata, or upstream exception details.
+The shared [telemetry contract](../../docs/telemetry.md) covers optional OTLP traces, metrics, and correlated logs.
+This adapter uses `service.namespace=whispers`, `service.name=kyutai-tts`, and the configured deployment environment.
+Only W3C version-00 `traceparent` propagates; authorization, baggage, and `tracestate` do not.
+Adapter spans cover RPC, inference session, and cleanup boundaries, not Python model internals or GPU kernels.
+This backend has no authentication, inbound TLS, or metrics scrape endpoint.
 
 ## Build and prepare
 

@@ -1,3 +1,5 @@
+mod telemetry;
+
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -439,12 +441,66 @@ fn raw_request(app: &Application, deadline: &str) -> tonic::codegen::http::Reque
         .unwrap()
 }
 
+async fn raw_status(response: h2::client::ResponseFuture) -> Code {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let response = response.await.unwrap();
+        if let Some(status) = tonic::Status::from_header_map(response.headers()) {
+            assert!(
+                response.body().is_end_stream(),
+                "grpc-status on nonterminal HEADERS"
+            );
+            return status.code();
+        }
+        let mut body = response.into_body();
+        while let Some(data) = body.data().await {
+            let data = data.unwrap();
+            body.flow_control().release_capacity(data.len()).unwrap();
+        }
+        tonic::Status::from_header_map(&body.trailers().await.unwrap().unwrap())
+            .unwrap()
+            .code()
+    })
+    .await
+    .unwrap()
+}
+
 fn grpc(value: impl prost::Message) -> bytes::Bytes {
     let payload = value.encode_to_vec();
     let mut bytes = vec![0];
     bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     bytes.extend(payload);
     bytes.into()
+}
+
+#[tokio::test]
+async fn raw_terminal_validation_malformed_unimplemented_and_unavailable() {
+    let (_client, app, server) = setup().await;
+    let (mut raw, _resume, connection) = raw(&app, 65535).await;
+    for (payload, expected) in [
+        (
+            grpc(SynthesizeSpeechRequest::default()),
+            Code::InvalidArgument,
+        ),
+        (
+            bytes::Bytes::from_static(&[0, 0, 0, 0, 1, 255]),
+            Code::Internal,
+        ),
+    ] {
+        let (response, mut upload) = raw.send_request(raw_request(&app, "1S"), false).unwrap();
+        upload.send_data(payload, true).unwrap();
+        assert_eq!(raw_status(response).await, expected);
+    }
+    let mut request = raw_request(&app, "1S");
+    *request.uri_mut() = format!("http://{}/unknown.Service/Unknown", app.config.listen)
+        .parse()
+        .unwrap();
+    let (response, _) = raw.send_request(request, true).unwrap();
+    assert_eq!(raw_status(response).await, Code::Unimplemented);
+    app.ready.store(false, Ordering::Release);
+    let (response, _) = raw.send_request(raw_request(&app, "1S"), true).unwrap();
+    assert_eq!(raw_status(response).await, Code::Unavailable);
+    connection.abort();
+    close(app, server).await;
 }
 
 #[tokio::test]
@@ -525,11 +581,13 @@ async fn header_admission_bounds_unary_uploads_without_end_stream_and_returns_ex
     tokio::time::sleep(Duration::from_millis(40)).await;
     let (second, _second_upload) = raw.send_request(raw_request(&app, "1S"), false).unwrap();
     let second = second.await.unwrap();
+    assert!(second.body().is_end_stream());
     assert_eq!(second.headers()["grpc-status"], "8");
     let first = tokio::time::timeout(Duration::from_secs(1), first)
         .await
         .unwrap()
         .unwrap();
+    assert!(first.body().is_end_stream());
     assert_eq!(first.headers()["grpc-status"], "4");
     assert!(app.ready.load(Ordering::Acquire));
     assert!(client.synthesize_speech(unary("next")).await.is_ok());

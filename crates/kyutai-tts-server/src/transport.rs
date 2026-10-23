@@ -46,30 +46,6 @@ fn admission<T>(request: &Request<T>) -> Result<Arc<Admission>, Status> {
         .ok_or_else(|| Status::internal("header admission missing"))
 }
 
-fn context<T>(request: &Request<T>) {
-    if let Some(value) = request
-        .metadata()
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-    {
-        let parts: Vec<_> = value.split('-').collect();
-        if parts.len() == 4
-            && parts[0] == "00"
-            && parts[1].len() == 32
-            && parts[2].len() == 16
-            && parts[3].len() == 2
-            && parts.iter().all(|p| {
-                p.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            && parts[1].bytes().any(|b| b != b'0')
-            && parts[2].bytes().any(|b| b != b'0')
-        {
-            eprintln!("{{\"event\":\"request_context\",\"traceparent\":\"{value}\"}}");
-        }
-    }
-}
-
 #[tonic::async_trait]
 impl tts::text_to_speech_server::TextToSpeech for Service {
     async fn list_voices(
@@ -84,12 +60,21 @@ impl tts::text_to_speech_server::TextToSpeech for Service {
         request: Request<SynthesizeSpeechRequest>,
     ) -> Result<Response<SynthesizeSpeechResponse>, Status> {
         let admission = admission(&request)?;
-        context(&request);
+        let rpc = request
+            .extensions()
+            .get::<Arc<crate::telemetry::Rpc>>()
+            .cloned();
+        if let Some(rpc) = &rpc {
+            rpc.stage("config");
+        }
         let request = request.into_inner();
         validation::voice(request.voice.as_ref(), &self.0.config.default_voice)?;
         validation::audio(request.audio_config.as_ref())?;
         if request.advanced_voice_options.is_some() {
             return Err(validation::invalid());
+        }
+        if let Some(rpc) = &rpc {
+            rpc.stage("input");
         }
         let input = request.input.ok_or_else(validation::invalid)?;
         if input.prompt.is_some() || input.custom_pronunciations.is_some() {
@@ -102,9 +87,9 @@ impl tts::text_to_speech_server::TextToSpeech for Service {
         if text.trim().is_empty() || text.len() > self.0.config.max_text_bytes {
             return Err(validation::invalid());
         }
-        let mut audio = self
-            .0
-            .launch(futures_util::stream::iter([Ok(text)]), admission);
+        let mut audio =
+            self.0
+                .launch_observed(futures_util::stream::iter([Ok(text)]), admission, rpc);
         let mut pcm = Vec::new();
         while let Some(frame) = audio.next().await {
             pcm.extend(frame?);
@@ -122,7 +107,13 @@ impl tts::text_to_speech_server::TextToSpeech for Service {
         request: Request<Streaming<StreamingSynthesizeRequest>>,
     ) -> Result<Response<Self::StreamingSynthesizeStream>, Status> {
         let admission = admission(&request)?;
-        context(&request);
+        let rpc = request
+            .extensions()
+            .get::<Arc<crate::telemetry::Rpc>>()
+            .cloned();
+        if let Some(rpc) = &rpc {
+            rpc.stage("config");
+        }
         let mut stream = request.into_inner();
         let first = tokio::time::timeout_at(admission.end, stream.message())
             .await
@@ -150,7 +141,7 @@ impl tts::text_to_speech_server::TextToSpeech for Service {
             };
             Ok(text)
         });
-        let audio = self.0.launch(input, admission);
+        let audio = self.0.launch_observed(input, admission, rpc);
         let responses = audio
             .map(|frame| frame.map(|audio_content| StreamingSynthesizeResponse { audio_content }));
         Ok(Response::new(Box::pin(responses)))

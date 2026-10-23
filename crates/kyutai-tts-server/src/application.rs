@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::{config::Config, inference::Worker, validation};
 
@@ -140,28 +141,81 @@ impl Application {
     where
         S: Stream<Item = Result<String, Status>> + Send + Unpin + 'static,
     {
+        self.launch_observed(input, admission, None)
+    }
+
+    pub(crate) fn launch_observed<S>(
+        self: &Arc<Self>,
+        input: S,
+        admission: Arc<Admission>,
+        rpc: Option<Arc<crate::telemetry::Rpc>>,
+    ) -> AudioStream
+    where
+        S: Stream<Item = Result<String, Status>> + Send + Unpin + 'static,
+    {
         let (tx, rx) = mpsc::channel(2);
         let (complete, completion) = oneshot::channel();
         let app = self.clone();
         tokio::spawn(async move {
             let _admission = admission.clone();
             let mut worker = app.worker.lock().await;
+            let mut session = rpc.as_ref().map(|rpc| {
+                rpc.event("dispatch");
+                rpc.child(false, "")
+            });
             let result = tokio::select! {
-                result = tokio::time::timeout_at(admission.end, app.run(&mut worker, input, tx.clone())) => {
+                result = tokio::time::timeout_at(admission.end, app.run(&mut worker, input, tx.clone(), rpc.as_ref())) => {
                     result.unwrap_or_else(|_| Err(Status::deadline_exceeded("synthesis deadline exceeded")))
                 }
                 _ = tx.closed() => Err(Status::cancelled("synthesis cancelled")),
                 _ = admission.cancel.cancelled() => Err(Status::cancelled("transport cancelled")),
-                _ = app.shutdown.cancelled() => Err(Status::unavailable("service shutting down")),
+                _ = app.shutdown.cancelled() => {
+                    if let Some(rpc) = &rpc { rpc.interrupted("failure", "shutdown"); }
+                    Err(Status::unavailable("service shutting down"))
+                },
             };
+            if let Some(session) = &mut session {
+                session.finish(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(Status::code)
+                        .unwrap_or(tonic::Code::Ok),
+                );
+            }
+            drop(session);
             if let Err(status) = &result {
+                if let Some(rpc) = &rpc {
+                    if app.shutdown.is_cancelled() {
+                        rpc.interrupted("failure", "shutdown");
+                    } else {
+                        rpc.failed(status);
+                    }
+                }
                 // A cancelled exchange may leave partial frames or streaming model state.
+                let mut cleanup = rpc.as_ref().map(|rpc| rpc.child(true, "stop_and_reap"));
                 app.mark_not_ready().await;
                 worker.stop().await;
-                eprintln!(
-                    "{{\"event\":\"session_failed\",\"code\":\"{:?}\"}}",
-                    status.code()
-                );
+                if let Some(cleanup) = &mut cleanup {
+                    let reaped = worker.is_exited().unwrap_or(false);
+                    cleanup.span.set_attribute("worker.reaped", reaped);
+                    cleanup.finish(if reaped {
+                        tonic::Code::Ok
+                    } else {
+                        tonic::Code::Unavailable
+                    });
+                    if !reaped && let Some(rpc) = &rpc {
+                        rpc.stage("cleanup");
+                    }
+                }
+            } else {
+                let mut cleanup = rpc.as_ref().map(|rpc| rpc.child(true, "reuse_noop"));
+                if let Some(cleanup) = &mut cleanup {
+                    cleanup.finish(tonic::Code::Ok);
+                }
+            }
+            if let Some(rpc) = &rpc {
+                rpc.session_finished();
             }
             let _ = complete.send(result);
         });
@@ -181,11 +235,18 @@ impl Application {
         worker: &mut Worker,
         mut input: S,
         tx: mpsc::Sender<Audio>,
+        rpc: Option<&Arc<crate::telemetry::Rpc>>,
     ) -> Result<(), Status>
     where
         S: Stream<Item = Result<String, Status>> + Unpin,
     {
-        if worker.exchange(json!({"op":"start"})).await?.status != "waiting" {
+        if let Some(rpc) = rpc {
+            rpc.stage("inference");
+        }
+        let exchange = rpc.map(|rpc| rpc.exchange());
+        let start = worker.exchange(json!({"op":"start"})).await;
+        drop(exchange);
+        if start?.status != "waiting" {
             return Err(Status::unavailable("invalid worker session"));
         }
         let mut waiting = true;
@@ -194,6 +255,9 @@ impl Application {
         let mut audio_bytes = 0usize;
         let mut calls = 0usize;
         loop {
+            if !ended && let Some(rpc) = rpc {
+                rpc.stage("input");
+            }
             let next = if ended {
                 None
             } else if waiting {
@@ -206,8 +270,14 @@ impl Application {
             if let Some(next) = next {
                 match next {
                     Some(value) => {
+                        if let Some(rpc) = rpc {
+                            rpc.stage("input");
+                        }
                         text = value?;
                         validation::text(&text)?;
+                        if let Some(rpc) = rpc {
+                            rpc.input(text.len());
+                        }
                         bytes += text.len();
                         if bytes > self.config.max_text_bytes {
                             return Err(Status::resource_exhausted("text byte limit exceeded"));
@@ -216,6 +286,9 @@ impl Application {
                     None => {
                         ended = true;
                         end = true;
+                        if let Some(rpc) = rpc {
+                            rpc.eof();
+                        }
                     }
                 }
             }
@@ -223,11 +296,17 @@ impl Application {
             if calls > self.config.max_steps + self.config.max_text_bytes + 1 {
                 return Err(Status::resource_exhausted("session frame limit exceeded"));
             }
+            if let Some(rpc) = rpc {
+                rpc.stage("inference");
+            }
+            let exchange = rpc.map(|rpc| rpc.exchange());
             let reply = worker
                 .exchange(
                     json!({"op":"step", "text":text, "end":end, "max_steps":self.config.max_steps}),
                 )
-                .await?;
+                .await;
+            drop(exchange);
+            let reply = reply?;
             let pcm = STANDARD
                 .decode(&reply.audio)
                 .map_err(|_| Status::unavailable("invalid worker audio"))?;
@@ -236,6 +315,10 @@ impl Application {
                 return Err(Status::resource_exhausted("audio byte limit exceeded"));
             }
             if !pcm.is_empty() {
+                if let Some(rpc) = rpc {
+                    rpc.output(pcm.len());
+                    rpc.stage("downstream");
+                }
                 tx.send(Ok(pcm))
                     .await
                     .map_err(|_| Status::cancelled("response closed"))?;

@@ -45,7 +45,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = toml::from_str(&std::fs::read_to_string(&args[1])?)?;
     config.validate()?;
     let address = config.listen.clone();
-    let device = config.device.clone();
+
     // Register shutdown before loading: startup can take minutes on CPU.
     let worker = tokio::select! {
         result = Worker::spawn(&config) => result?,
@@ -60,10 +60,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let service = TextToSpeechServer::new(Service(app.clone()))
         .max_decoding_message_size(8192)
         .max_encoding_message_size(6_000_000);
-    eprintln!(
-        "{}",
-        serde_json::json!({"event": "ready", "device": device})
-    );
+    tracing::info!(target: "kyutai_tts_server::telemetry", event = "ready", "adapter ready");
     let listener = tokio::net::TcpListener::bind(address).await?;
     let routes = tonic::service::Routes::new(health).add_service(service);
     let result = kyutai_tts_server::runtime::serve(listener, routes, app.clone(), signal()).await;
@@ -74,9 +71,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    let health = std::env::args().nth(1).as_deref() == Some("health");
+    let guard = if health {
+        None
+    } else {
+        match whispers_observability::init(
+            "kyutai-tts",
+            env!("CARGO_PKG_VERSION"),
+            &["kyutai_tts_server"],
+        ) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                eprintln!("observability configuration failed");
+                std::process::exit(1);
+            }
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime initialization");
+    let result = runtime.block_on(run());
+    drop(runtime);
+    if let Err(error) = result {
         let message = if error.downcast_ref::<tonic::Status>().is_some_and(|status| {
             status.message() == kyutai_tts_server::inference::CUDA_UNAVAILABLE
         }) {
@@ -84,10 +102,17 @@ async fn main() {
         } else {
             "startup, configuration, artifacts or transport failure"
         };
-        eprintln!(
-            "{}",
-            serde_json::json!({"event": "fatal", "message": message})
-        );
+        if health {
+            eprintln!("{message}");
+        } else {
+            tracing::error!(target: "kyutai_tts_server::telemetry", event = "fatal", reason = message, "adapter failed");
+        }
+        if let Some(guard) = guard {
+            guard.shutdown();
+        }
         std::process::exit(1);
+    }
+    if let Some(guard) = guard {
+        guard.shutdown();
     }
 }
