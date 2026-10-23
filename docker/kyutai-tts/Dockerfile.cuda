@@ -20,6 +20,7 @@ RUN uv sync --frozen --no-dev --no-install-project --no-cache --python 3.11.14
 RUN .venv/bin/python -c "import moshi, sphn, torch; from moshi.models.tts import TTSModel; from moshi.models.lm import LMGen; assert '/site-packages/moshi/' in moshi.__file__; assert torch.__version__ == '2.9.1+cu128'; assert torch.version.cuda == '12.8'; assert 'sm_80' in torch._C._cuda_getArchFlags().split(); print(torch._C._cuda_getArchFlags())"
 
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 NO_TORCH_COMPILE=1 CUDA_CACHE_PATH=/tmp/cuda-cache
 COPY --from=python-build /opt/python /opt/python
