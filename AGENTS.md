@@ -6,7 +6,9 @@
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Toolchains, protocol generation, builds, and checks. |
 | [crates/whispers-proto/](crates/whispers-proto/) | Committed Google wire contracts and reflection descriptor. |
 | [crates/whispers-server/](crates/whispers-server/) | Router core, gRPC adapters, telemetry, and test fixtures. |
-| [crates/kyutai-stt-server/](crates/kyutai-stt-server/) | STT adapter and isolated native inference process. |
+| [crates/kyutai-stt-server/](crates/kyutai-stt-server/) | Separate STT model service with an in-process native owner thread. |
+| [crates/whispers-transport/](crates/whispers-transport/) | Shared bounded H2 framing, terminal status, flow credit, and connection shutdown. |
+| [crates/whispers-observability/](crates/whispers-observability/) | Shared telemetry identity, propagation, exporters, and JSON log correlation. |
 | [crates/kyutai-tts-server/](crates/kyutai-tts-server/) | TTS adapter and isolated Python worker lifecycle. |
 | [services/kyutai-stt/](services/kyutai-stt/README.md) | Model preparation, manifests, pinned Moshi dependency, and provenance. |
 | [services/kyutai-tts/](services/kyutai-tts/README.md) | Python worker, CPU/CUDA locks, tests, artifact pins, and licenses. |
@@ -18,6 +20,7 @@
 | [docker/](docker/) | Separate CPU and CUDA model images, all with root build contexts. |
 | [infra/pulumi/](infra/pulumi/) | Independent router, STT, and TTS projects. |
 | [docs/deployment.md](docs/deployment.md) | Manual image publication, Pulumi phases, artifact verification, TLS checks, and rollback. |
+| [docs/telemetry.md](docs/telemetry.md) | Resource identity, lifecycle spans, privacy, collector policy, and approved smoke checks. |
 | [.agents/skills/reviewing-changes/SKILL.md](.agents/skills/reviewing-changes/SKILL.md) | Repository-specific review inputs. |
 
 # Hints

@@ -298,7 +298,7 @@ Compose mounts its configuration read-only; restart the router after a configura
 | `bind` | `0.0.0.0:50051` | Container listener address |
 | `routes.stt` / `routes.tts` | Fixture route maps | Exact model ID to backend gRPC endpoint |
 | `limits.max_message_bytes` | `4194304` | Maximum individual gRPC message size |
-| `limits.max_concurrent_calls` | `64` | Concurrent call bound |
+| `limits.max_concurrent_calls` | `64` | Total call bound, including STT queue wait |
 | `limits.stream_buffer_capacity` | `8` | Bounded stream queue capacity |
 | `limits.connect_timeout_ms` | `3000` | Backend connection timeout |
 | `limits.default_timeout_ms` | `300000` | Default call timeout |
@@ -315,16 +315,54 @@ To connect a model service, replace the relevant route endpoint with its compati
 Clients select the map key, not a caller-supplied backend URL.
 The model service owns inference and backend-specific validation.
 
+### STT queue
+
+Each router process permits one active STT call per canonical backend endpoint.
+Unary and stream calls share that slot, including model aliases with the same endpoint.
+The router never preempts an active call; TTS behavior remains unchanged.
+The slot lasts through the response's terminal status, EOF, cancellation, or drop, not just response headers.
+
+When the slot becomes free, the router selects the shortest observed audio duration among queued calls.
+For explicit headerless `LINEAR16`, `MULAW`, and `ALAW`, it computes milliseconds as `audio_bytes * 1000 / (sample_rate * channels * bytes_per_sample)`.
+It requires a declared sample rate of 8000–48000 Hz and 1–8 channels for this estimate.
+Unary content uses its complete byte count; streams use only audio bytes that the router already observes.
+A stream estimate is a lower bound, not a prediction of its eventual total.
+Compressed audio, automatic format detection, URI content, and streams without observed audio use a fixed 60-second priority score.
+Equal scores use arrival order.
+After 30 seconds of queue wait, a call takes priority over all younger calls; such older calls use arrival order.
+These fixed rules require no additional configuration.
+
+An idle endpoint dispatches immediately after route selection, even before a stream sends audio.
+A queued stream also starts as soon as it wins the slot; it does not need to finish its upload.
+Responses flow while the client continues its upload.
+The input relay retains at most `stream_buffer_capacity` frames plus one frame of lookahead, apart from bounded transport and codec buffers.
+Each frame remains subject to `max_message_bytes`; a full relay queue applies backpressure to the client.
+The router neither buffers a whole recording nor spools audio to disk.
+Its estimate stops at that bounded lookahead until dispatch permits more input.
+
+`max_concurrent_calls` bounds all admitted calls, including queue wait; calls above that limit return `RESOURCE_EXHAUSTED`.
+The original call deadline includes queue wait, and cancellation or expiry removes the queued call without backend dispatch.
+Age priority prevents younger calls from indefinitely overtaking older calls; it does not bound an active call's duration.
+This queue coordinates one router process only, not multiple replicas or direct backend clients.
+Gateway cancellation does not acknowledge backend cleanup completion.
+The native STT backend permits one active/reset session plus at most one bounded handoff call.
+That call waits for the actual inference lease under its original deadline; cancellation, expiry, or shutdown prevents inference.
+Reset acknowledgement precedes the next session; neither active work preemption nor two concurrent inference sessions occur.
+Direct clients and other router processes share this backend bound.
+Full HTTP admission returns `RESOURCE_EXHAUSTED`; the router forwards that safety response without retries or replay.
+
 ## Telemetry and local exposure
 
-The router emits JSON logs without speech payloads, transcripts, credentials, or arbitrary metadata.
-The default Compose file sets `WHISPERS_DEPLOYMENT_ENVIRONMENT=local` and `OTEL_SERVICE_NAME=whispers`.
-For the default stack, optional `.env.telemetry` values configure OTLP HTTP/protobuf trace and metric export.
-Use `OTEL_EXPORTER_OTLP_ENDPOINT` for a shared collector base URL.
-Use `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` for signal-specific URLs.
-Without OTLP endpoints, the router emits logs only.
-Backend telemetry remains separate: STT uses limited lifecycle logs; TTS emits content-free JSON lifecycle logs and supports `traceparent` correlation.
-Neither backend provides the router's OTLP exporter or a metrics endpoint.
+The router and both model adapters emit content-free JSON logs and optional OTLP traces, metrics, and correlated logs.
+The [telemetry contract](docs/telemetry.md) defines resource attributes, span phases, privacy limits, collector configuration, and post-deployment checks.
+Every service uses `service.namespace=whispers`, a unique `service.name`, and `deployment.environment.name`.
+Compose sets environment `local`; Pulumi derives the environment from its validated stack name (`prod` for production).
+All base stacks accept optional `.env.telemetry` values; no local stack requires an external collector.
+Use `OTEL_EXPORTER_OTLP_ENDPOINT` for all signals, or the respective `TRACES`, `METRICS`, and `LOGS` endpoint variables.
+Only `http/protobuf` transport is supported; no service exposes a metrics scrape endpoint.
+Without OTLP endpoints, JSON logs remain local.
+The CPU/CUDA stacks require the explicit [telemetry network overlay](compose.telemetry.yaml) for external export.
+That overlay grants bridge egress; default private model networking remains unchanged.
 Keep credentials outside the repository.
 
 Standard gRPC health and reflection share the native gRPC listener.
@@ -342,7 +380,9 @@ Gateway TLS does not add application authentication; backend connections use pri
 | --- | --- |
 | `crates/whispers-proto/` | Committed Google protobuf types, gRPC clients/servers, and reflection descriptor |
 | `crates/whispers-server/` | Router core, gRPC adapters, configuration, telemetry, and test fixture binary |
-| [crates/kyutai-stt-server/](crates/kyutai-stt-server/) | Native STT adapter and isolated inference process |
+| [crates/kyutai-stt-server/](crates/kyutai-stt-server/) | STT model service with an in-process native owner thread |
+| [crates/whispers-transport/](crates/whispers-transport/) | Shared bounded H2 transport, terminal status, flow credit, and connection shutdown |
+| [crates/whispers-observability/](crates/whispers-observability/) | Shared resource identity, trace propagation, exporters, and JSON log correlation |
 | [crates/kyutai-tts-server/](crates/kyutai-tts-server/) | TTS adapter and isolated Python worker lifecycle |
 | [services/kyutai-stt/](services/kyutai-stt/README.md) | STT model manifest, pinned Moshi dependency, provenance, and preparation |
 | [services/kyutai-tts/](services/kyutai-tts/README.md) | TTS Python worker, artifact pins, dependency locks, licenses, and tests |

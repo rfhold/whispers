@@ -62,6 +62,29 @@ Combined GPU startup, VRAM capacity, latency, throughput, and audio quality requ
 Image builds and CPU RSS do not establish those properties.
 Read the [GPU requirements](../README.md#gpu-host-requirements) before any GPU execution.
 
+## Telemetry deployment checks
+
+The [telemetry contract](telemetry.md) owns signal configuration, privacy limits, network-policy limitations, and the approved post-deployment smoke procedure.
+All three serve Deployments export traces, metrics, and logs to `https://telemetry.holdenitdown.net:4318` through `http/protobuf`.
+Each uses fixed namespace identity `whispers` and its unique service name.
+The validated stack name supplies `deployment.environment.name`; stack `prod` emits `prod` without another stack configuration key.
+The downward API supplies `K8S_NAMESPACE`, `K8S_POD_NAME`, and `K8S_POD_UID`.
+Artifact preparation Jobs receive no exporter configuration; all phase and artifact-verification gates remain necessary.
+
+Before an approved update:
+
+- Confirm that each immutable image includes the shared telemetry implementation.
+- Confirm collector DNS and TLS trust from each service's network path.
+- Review the serve policy's destination-unrestricted TCP4318 egress and cluster DNS rule.
+- Confirm that policy enforcement and load-balancer translation permit the actual collector path.
+- Preserve preparation-only HTTPS egress, resource budgets, security contexts, and artifact gates.
+
+The public collector hostname does not prove a Kubernetes namespace or pod selector.
+Native NetworkPolicy cannot match an FQDN; the telemetry exception opens only TCP4318, not TCP443 or TCP4040.
+A source check does not prove live ingestion or Grafana trace-to-log links.
+After deployment, request separate approval for the content-safe Kuri-to-Whispers Tempo/Loki smoke in the telemetry contract.
+Do not substitute deterministic fixture results for that live check.
+
 ## Publish immutable ARM64 images
 
 Run publication commands only after approval for the registry destination.
@@ -316,6 +339,36 @@ The service commands are `kyutai-stt-server --config /etc/kyutai-stt/config.toml
 Both expose `health --endpoint http://127.0.0.1:50051` for native gRPC probes.
 Neither executable uses a `serve` subcommand.
 Repeat preparation, verification, and promotion for the other model.
+
+## STT release-candidate acceptance
+
+Require separate approval for the exact release candidate, hardware, artifacts, and CPU/GPU tests before real inference.
+Downloads, image publication, deployment, and live calls each retain their separate approval gates.
+Local mocks and transport fixtures establish no real-device reset equivalence, cancellation latency, VRAM stability, or hard-hang recovery.
+Complete target acceptance before any release claim about those properties.
+
+The native STT model now resides on one dedicated owner thread inside the separate STT service process.
+The public service, health, and preparation commands above remain unchanged; no private ASR worker entry point exists.
+Health reports `SERVING` only after verification, model load, two warmup frames, and initial reset.
+Ordinary cancellation and reset keep health `SERVING`; they cause no internal model reload or probe-driven recovery cycle.
+Fatal native failure permanently fences admission, marks both overall and Speech health `NOT_SERVING`, and triggers bounded service failure.
+Kubernetes owns replacement; probe threshold extensions do not substitute for a safe reset boundary.
+
+For the separately approved target tests:
+
+- Repeat cancellation across partial recordings, then submit a distinct recording after each reset acknowledgement.
+- Compare each distinct recording with its fresh-session baseline for transcript and state isolation.
+- Measure the active-frame, synchronization/reset, handoff, and next-output phases separately under representative load.
+- Verify exactly one model constructor and startup warmup sequence per process, with no ordinary cancellation reload.
+- Check VRAM stability across repeated cancellations and successful sessions, with explicit shared-GPU headroom.
+- Exercise approved native failure cases and verify permanent fencing, bounded service failure, and Kubernetes replacement behavior.
+- Inspect the [trace phase graph](telemetry.md#trace-and-log-contract), finite terminal status, cleanup acknowledgement, and zero leaked active-session counters.
+- Verify that handoff wait appears in the backend RPC, not active inference, and retains the original deadline.
+
+Cancellation includes an active synchronous frame and a safe device boundary; no subsecond or fixed cancellation-latency promise applies.
+A whole-request duration alone does not identify reset cost.
+A hard driver hang requires target evidence for timely device release; local control-flow tests do not establish that result.
+Retain the prior immutable deployment as rollback protection until target acceptance passes.
 
 ## Optional STT CUDA diarization
 

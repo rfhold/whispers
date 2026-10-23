@@ -3,7 +3,11 @@
 Read [README.md](README.md) for the four-RPC contract and local configuration.
 Use the [manual deployment guide](docs/deployment.md) for operator-controlled publication, artifact preparation, and the three Pulumi projects.
 Keep the router independent of model inference implementations.
-All four Rust crates share this workspace; both model services reuse `whispers-proto` without duplicate protocol sources.
+All six Rust crates share this workspace; both model services reuse `whispers-proto` without duplicate protocol sources.
+The shared `whispers-observability` crate owns the [telemetry contract](docs/telemetry.md).
+The shared `whispers-transport` crate owns bounded H2 framing, terminal status, flow credit, cancellation, and connection shutdown.
+Service runtime bindings retain admission, deadlines, routing, and telemetry policy.
+STT owns its native model on one dedicated thread inside the separate model service, not inside the router.
 Keep speech payloads, transcripts, credentials, and model artifacts out of logs and repository files.
 
 ## Toolchains
@@ -152,9 +156,18 @@ docker compose config --quiet
 docker compose --profile test --profile smoke config --quiet
 docker compose -f compose.cpu.yaml config --quiet
 docker compose -f compose.cuda.yaml config --quiet
+docker compose -f compose.cpu.yaml -f compose.telemetry.yaml config --quiet
+docker compose -f compose.cuda.yaml -f compose.telemetry.yaml config --quiet
 bash -n scripts/test-compose.sh
 git diff --check
 ```
+
+Workspace tests automatically run the local grpcurl interoperability check in `crates/whispers-transport/tests/grpcurl.rs` when `grpcurl` exists on `PATH`.
+If the binary is absent, the test prints an explicit skip; a workspace pass alone does not prove grpcurl interoperability.
+The check uses a loopback-only deterministic H2 fixture, not model inference or an external service.
+Raw-H2 tests separately verify terminal HEADERS/END_STREAM, real trailers, whole-call deadlines, and response DATA credit.
+Native STT compilation requires no weights; owner-thread mocks prove lifecycle and handoff control flow, not real-device safety or performance.
+Target CPU/GPU acceptance requires separate approval through the [deployment guide](docs/deployment.md#stt-release-candidate-acceptance).
 
 For TTS Python checks without weights:
 
