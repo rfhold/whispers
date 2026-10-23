@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readDeploymentConfig } from "./policy";
 import { name, configPath, configToml, diarizationConfigToml, startupSeconds, verifyScript, extraData } from "./model";
 import { preparationScript } from "./preparation";
+import { telemetryEnvironment, telemetryEgress, dnsEgress } from "./telemetry";
 
 export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Config("kubernetes")) {
   const settings = readDeploymentConfig(config, kubernetes);
@@ -58,7 +59,7 @@ export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Con
     metadata: { ...metadata, name: `${name}-network` }, spec: {
       podSelector: { matchLabels: selector }, policyTypes: ["Ingress", "Egress"],
       ingress: [{ from: [{ podSelector: { matchLabels: { "app.kubernetes.io/name": "whispers", "app.kubernetes.io/part-of": "whispers" } } }], ports: [{ port: 50051, protocol: "TCP" }] }],
-      egress: [],
+      egress: [dnsEgress, telemetryEgress],
     },
   }, options);
   const preparationNetwork = new k8s.networking.v1.NetworkPolicy(`${name}-prepare-network`, {
@@ -98,7 +99,7 @@ export function deploy(config = new pulumi.Config(), kubernetes = new pulumi.Con
         template: { metadata: { labels, annotations }, spec: {
           ...podSpec, containers: [{ name, image: settings.image, imagePullPolicy: "IfNotPresent",
             command: [`${name}-server`], args: ["--config", configPath], securityContext: containerSecurity,
-            env: [...env, { name: "HF_HUB_OFFLINE", value: "1" }, { name: "TRANSFORMERS_OFFLINE", value: "1" }],
+            env: [...env, ...telemetryEnvironment(name, pulumi.getStack()), { name: "HF_HUB_OFFLINE", value: "1" }, { name: "TRANSFORMERS_OFFLINE", value: "1" }],
             ports: [{ name: "grpc", containerPort: 50051, protocol: "TCP" }], resources: settings.serveResources,
             startupProbe: { ...health, periodSeconds: 10, failureThreshold: startupSeconds / 10 + 6 },
             readinessProbe: { ...health, periodSeconds: 5, failureThreshold: 3 },

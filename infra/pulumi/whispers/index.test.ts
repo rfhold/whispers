@@ -4,6 +4,15 @@ import { before, after, test } from "node:test";
 import * as pulumi from "@pulumi/pulumi";
 import { readDeploymentConfig, requireImmutableImage } from "./policy";
 
+import { telemetryEnvironment } from "./telemetry";
+
+test("validates the stack-derived deployment environment", () => {
+  assert.equal(telemetryEnvironment("whispers", "prod")[1].value, "prod");
+  for (const stack of ["", "Prod", "a/b", "prod\n", "a".repeat(65)]) {
+    assert.throws(() => telemetryEnvironment("whispers", stack), /deployment environment/);
+  }
+});
+
 const image = `cr.holdenitdown.net/rfhold/whispers@sha256:${"a".repeat(64)}`;
 const valid = {
   namespace: "whispers", image,
@@ -147,7 +156,15 @@ test("places one ordinary router on Mars without GPU runtime, quantities, or env
   assert.equal(pod().containers.length, 1);
   const container = pod().containers[0];
   assert.equal(container.image, image);
-  assert.deepEqual(container.env, [{ name: "TOKIO_WORKER_THREADS", value: "2" }]);
+  assert.deepEqual(container.env, [
+    { name: "TOKIO_WORKER_THREADS", value: "2" },
+    { name: "OTEL_SERVICE_NAME", value: "whispers" },
+    { name: "WHISPERS_DEPLOYMENT_ENVIRONMENT", value: "prod" },
+    { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "https://telemetry.holdenitdown.net:4318" },
+    { name: "OTEL_EXPORTER_OTLP_PROTOCOL", value: "http/protobuf" },
+    ...Object.entries({ K8S_NAMESPACE: "metadata.namespace", K8S_POD_NAME: "metadata.name", K8S_POD_UID: "metadata.uid" })
+      .map(([name, fieldPath]) => ({ name, valueFrom: { fieldRef: { fieldPath } } })),
+  ]);
   assert.equal(container.envFrom, undefined);
   assert.deepEqual(container.resources, {
     requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "500m", memory: "256Mi" },
@@ -223,7 +240,7 @@ test("routes native gRPC through the shared gateway without public service ports
   ].sort());
 });
 
-test("allows only gateway ingress, same-namespace model egress, and cluster DNS", () => {
+test("allows gateway ingress, model egress, cluster DNS, and only TCP4318 telemetry egress", () => {
   assert.deepEqual(resource("kubernetes:networking.k8s.io/v1:NetworkPolicy", "whispers-network").spec, {
     podSelector: { matchLabels: { "app.kubernetes.io/name": "whispers", "app.kubernetes.io/part-of": "whispers" } },
     policyTypes: ["Ingress", "Egress"],
@@ -231,6 +248,7 @@ test("allows only gateway ingress, same-namespace model egress, and cluster DNS"
     egress: [
       { to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } }], ports: [{ port: 53, protocol: "UDP" }, { port: 53, protocol: "TCP" }] },
       { to: ["kyutai-stt", "kyutai-tts"].map((name) => ({ podSelector: { matchLabels: { "app.kubernetes.io/name": name, "app.kubernetes.io/part-of": "whispers" } } })), ports: [{ port: 50051, protocol: "TCP" }] },
+      { ports: [{ port: 4318, protocol: "TCP" }] },
     ],
   });
 });

@@ -58,7 +58,7 @@ Each model project must supply a same-namespace Service and pod labels:
 
 Model ingress policies must permit the router labels on TCP `50051`.
 Router ingress permits only namespace `ingress` on TCP `50051`.
-Router egress permits only these model labels in the same namespace and namespace `kube-system` DNS on UDP/TCP `53`.
+Router egress permits these model labels in the same namespace, namespace `kube-system` DNS on UDP/TCP `53`, and destination-unrestricted TCP `4318`.
 The DNS rule follows the sibling projects' namespace-scoped convention.
 
 The router binds `0.0.0.0:50051` and mounts no model artifacts.
@@ -69,7 +69,11 @@ Health and reflection share the routed gRPC listener without additional applicat
 The pod uses UID/GID `65532`, a read-only root filesystem, and a bounded `64Mi` writable `/tmp` volume.
 `TOKIO_WORKER_THREADS=2` bounds Tokio workers on the Altra host.
 The termination grace period is 30 seconds; application shutdown has a ten-second budget.
-No external telemetry collector configuration or egress exists.
+The serve Deployment exports OTLP traces, metrics, and logs to `https://telemetry.holdenitdown.net:4318` through `http/protobuf`.
+Its service name is `whispers`; the validated stack name supplies the deployment environment (`prod` for production).
+The downward API supplies namespace, pod name, and pod UID.
+The [telemetry contract](../../../docs/telemetry.md) defines identity, privacy, and the TCP4318 destination-selector limitation.
+No stack image or resource-budget default changes.
 
 ## Local checks
 

@@ -11,6 +11,9 @@ x-hardened: &hardened
     - backend
   stop_grace_period: 30s
   restart: "no"
+  env_file:
+    - path: .env.telemetry
+      required: false
 
 services:
   router:
@@ -52,6 +55,8 @@ services:
     environment:
       TOKIO_WORKER_THREADS: "2"
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: kyutai-stt
     deploy:
       resources:
         reservations:
@@ -88,6 +93,8 @@ services:
     environment:
       TOKIO_WORKER_THREADS: "2"
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: kyutai-tts
     deploy:
       resources:
         reservations:

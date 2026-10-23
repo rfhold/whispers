@@ -1,0 +1,17 @@
+services:
+  router:
+    networks:
+      - backend
+      - telemetry
+  kyutai-stt:
+    networks:
+      - backend
+      - telemetry
+  kyutai-tts:
+    networks:
+      - backend
+      - telemetry
+
+networks:
+  telemetry:
+    driver: bridge

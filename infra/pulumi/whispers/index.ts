@@ -2,6 +2,7 @@ import * as k8s from "@pulumi/kubernetes";
 import * as pulumi from "@pulumi/pulumi";
 import { createHash } from "node:crypto";
 import { readDeploymentConfig } from "./policy";
+import { telemetryEnvironment, telemetryEgress } from "./telemetry";
 
 const settings = readDeploymentConfig(new pulumi.Config(), new pulumi.Config("kubernetes"));
 const provider = new k8s.Provider("whispers-kubernetes", { context: settings.context });
@@ -62,7 +63,7 @@ new k8s.apps.v1.Deployment("whispers", {
           name: "whispers", image: settings.image, imagePullPolicy: "IfNotPresent",
           command: ["whispers-server"], args: ["--config", "/etc/whispers/config.yaml"],
           ports: [{ name: "grpc", containerPort: 50051, protocol: "TCP" }],
-          env: [{ name: "TOKIO_WORKER_THREADS", value: "2" }],
+          env: [{ name: "TOKIO_WORKER_THREADS", value: "2" }, ...telemetryEnvironment("whispers", pulumi.getStack())],
           securityContext: {
             runAsNonRoot: true, privileged: false, allowPrivilegeEscalation: false,
             readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] },
@@ -123,6 +124,7 @@ new k8s.networking.v1.NetworkPolicy("whispers-network", {
         } } })),
         ports: [{ port: 50051, protocol: "TCP" }],
       },
+      telemetryEgress,
     ],
   },
 }, options);

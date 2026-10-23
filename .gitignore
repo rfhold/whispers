@@ -6,4 +6,5 @@
 .env
 .env.*
 !.env.example
+!.env.telemetry.example
 .worktrees/

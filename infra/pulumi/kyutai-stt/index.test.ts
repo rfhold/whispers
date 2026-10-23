@@ -8,6 +8,15 @@ import { createHash } from "node:crypto";
 import { name, revision, diarizationRevision, diarizationConfigToml, configPath, configToml, startupSeconds, prepareCommand, verifyScript, extraData } from "./model";
 import { preparationScript } from "./preparation";
 
+import { telemetryEnvironment } from "./telemetry";
+
+test("validates the stack-derived deployment environment", () => {
+  assert.equal(telemetryEnvironment(name, "prod")[1].value, "prod");
+  for (const stack of ["", "Prod", "a/b", "prod\n", "a".repeat(65)]) {
+    assert.throws(() => telemetryEnvironment(name, stack), /deployment environment/);
+  }
+});
+
 const phase = process.env.TEST_PHASE ?? "serve";
 const image = `cr.holdenitdown.net/rfhold/${name}@sha256:${"a".repeat(64)}`;
 const diarization = process.env.TEST_DIARIZATION === "true";
@@ -174,6 +183,18 @@ test("uses the exact config, truthful health CLI, and mutually exclusive explici
     assert.deepEqual(options.get(`kubernetes:batch/v1:Job::${name}-prepare-${valid.artifactSet}-job`)?.customTimeouts, { create: "250m", update: "250m" });
   }
 });
+test("exports all signals only from serve pods with unique identity and downward API metadata", () => {
+  const entries = pod().containers[0].env;
+  const telemetry = entries.filter((e: any) => /^(OTEL_|WHISPERS_DEPLOYMENT_ENVIRONMENT|K8S_NAMESPACE|K8S_POD_NAME|K8S_POD_UID)/.test(e.name));
+  assert.deepEqual(telemetry, phase === "prepare" ? [] : [
+    { name: "OTEL_SERVICE_NAME", value: name },
+    { name: "WHISPERS_DEPLOYMENT_ENVIRONMENT", value: "prod" },
+    { name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "https://telemetry.holdenitdown.net:4318" },
+    { name: "OTEL_EXPORTER_OTLP_PROTOCOL", value: "http/protobuf" },
+    ...Object.entries({ K8S_NAMESPACE: "metadata.namespace", K8S_POD_NAME: "metadata.name", K8S_POD_UID: "metadata.uid" })
+      .map(([name, fieldPath]) => ({ name, valueFrom: { fieldRef: { fieldPath } } })),
+  ]);
+});
 test("pins preparation verification to the repository STT artifact manifest", () => {
   const manifest = JSON.parse(readFileSync(`${__dirname}/../../../services/kyutai-stt/model/manifest.json`, "utf8"));
   assert.equal(revision, manifest.revision);
@@ -189,7 +210,10 @@ test("has only a private Service, router-only ingress, offline serving, and sepa
   assert.deepEqual(resource("kubernetes:core/v1:Service", "").spec, { type: "ClusterIP", selector, ports: [{ name: "grpc", port: 50051, targetPort: "grpc", protocol: "TCP", appProtocol: "kubernetes.io/h2c" }] });
   assert.deepEqual(resource("kubernetes:networking.k8s.io/v1:NetworkPolicy", "-network").spec, {
     podSelector: { matchLabels: selector }, policyTypes: ["Ingress", "Egress"],
-    ingress: [{ from: [{ podSelector: { matchLabels: { "app.kubernetes.io/name": "whispers", "app.kubernetes.io/part-of": "whispers" } } }], ports: [{ port: 50051, protocol: "TCP" }] }], egress: [],
+    ingress: [{ from: [{ podSelector: { matchLabels: { "app.kubernetes.io/name": "whispers", "app.kubernetes.io/part-of": "whispers" } } }], ports: [{ port: 50051, protocol: "TCP" }] }], egress: [
+      { to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } }], ports: [{ port: 53, protocol: "UDP" }, { port: 53, protocol: "TCP" }] },
+      { ports: [{ port: 4318, protocol: "TCP" }] },
+    ],
   });
   const prep = resource("kubernetes:networking.k8s.io/v1:NetworkPolicy", "-prepare-network").spec;
   assert.deepEqual(prep.podSelector, { matchLabels: { ...selector, "app.kubernetes.io/name": `${name}-prepare` } });

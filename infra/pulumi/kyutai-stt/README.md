@@ -47,7 +47,7 @@ When disabled, the policy ignores the two diarization artifact keys.
 
 Follow the [manual deployment procedure](../../../docs/deployment.md#optional-stt-cuda-diarization) for separate model preparation, activation, and rollback.
 Pulumi never prepares Community-1, accepts gated terms, or passes runtime credentials.
-The service retains its offline environment and egress denial.
+The service retains its offline artifact environment; only cluster DNS and TCP4318 telemetry egress supplement the private RPC path.
 
 The enabled service uses the exact [CUDA diarization config](../../../config/kyutai-stt-diarization-cuda.toml).
 It permits 14,400 seconds of audio, 14,400 seconds for finalization, and a 28,800-second total backend timeout.
@@ -144,7 +144,12 @@ The trusted preparation Job has write access to the export; inference mounts onl
 Inference labels are `app.kubernetes.io/name=kyutai-stt` and `app.kubernetes.io/part-of=whispers`.
 Preparation uses `app.kubernetes.io/name=kyutai-stt-prepare` with the same part-of label.
 Only same-namespace router pods with `name=whispers` and `part-of=whispers` receive TCP `50051` ingress permission.
-Inference has no egress. Preparation permits kube-system DNS and public IPv4 TCP `443`, with private address ranges excluded.
+Inference permits kube-system DNS and destination-unrestricted TCP `4318` for OTLP telemetry.
+Preparation permits kube-system DNS and public IPv4 TCP `443`, with private address ranges excluded.
+Only the serve Deployment receives exporter configuration; preparation Jobs receive none.
+The [telemetry contract](../../../docs/telemetry.md) defines identity, privacy, the collector endpoint, and destination-selector limitations.
+The validated stack name supplies the deployment environment; stack `prod` emits `prod`.
+The serve service name is `kyutai-stt`; the downward API supplies namespace, pod name, and pod UID.
 Standard NetworkPolicy cannot restrict HTTPS by hostname; pinned download URLs and hash checks enforce artifact identity, not destination-level confinement.
 NFS node-level mount traffic can bypass pod network policies; these policies do not prove NFS isolation.
 Both workloads depend on policy resource creation, but CNI propagation still requires live verification.

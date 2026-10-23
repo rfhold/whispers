@@ -10,6 +10,9 @@ x-hardened: &hardened
     - backend
   stop_grace_period: 30s
   restart: "no"
+  env_file:
+    - path: .env.telemetry
+      required: false
 
 services:
   router:
@@ -43,6 +46,9 @@ services:
   kyutai-stt:
     <<: *hardened
     image: kyutai-stt:latest
+    environment:
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: kyutai-stt
     build:
       context: .
       dockerfile: docker/kyutai-stt/Dockerfile
@@ -68,6 +74,9 @@ services:
   kyutai-tts:
     <<: *hardened
     image: kyutai-tts:latest
+    environment:
+      WHISPERS_DEPLOYMENT_ENVIRONMENT: local
+      OTEL_SERVICE_NAME: kyutai-tts
     build:
       context: .
       dockerfile: docker/kyutai-tts/Dockerfile
