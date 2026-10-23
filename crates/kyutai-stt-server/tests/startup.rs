@@ -59,40 +59,25 @@ fn artifact_integrity_rejects_corruption() {
 }
 
 #[tokio::test]
-async fn native_worker_fails_closed_before_ready_on_missing_models() {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kyutai-stt-server"));
-    let result = tokio::time::timeout(
+async fn native_owner_fails_closed_before_ready_on_missing_models() {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let result = kyutai_stt_server::adapters::owner::NativeInference::load(
+        std::path::Path::new("/nonexistent-kyutai-stt-models"),
+        kyutai_stt_server::config::Device::Cpu,
         Duration::from_secs(5),
-        command
-            .arg("worker")
-            .arg("--model-dir")
-            .arg("/nonexistent-kyutai-stt-models")
-            .kill_on_drop(true)
-            .output(),
+        shutdown.clone(),
     )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!result.status.success());
-    assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("missing model artifact"));
+    .await;
+    assert!(result.is_err());
+    assert!(shutdown.is_cancelled());
 }
 
 #[cfg(not(feature = "cuda"))]
 #[tokio::test]
-async fn cpu_binary_rejects_cuda_in_service_and_worker_before_model_load() {
+async fn cpu_binary_rejects_cuda_in_service_before_model_load() {
     let config =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/kyutai-stt-cuda.toml");
-    for args in [
-        vec!["--config", config.to_str().unwrap()],
-        vec![
-            "worker",
-            "--model-dir",
-            "/nonexistent-kyutai-stt-models",
-            "--device",
-            "cuda:3",
-        ],
-    ] {
+    for args in [vec!["--config", config.to_str().unwrap()]] {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::new(env!("CARGO_BIN_EXE_kyutai-stt-server"))

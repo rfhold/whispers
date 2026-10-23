@@ -1,7 +1,7 @@
 use std::pin::Pin;
 
 use futures_util::{Stream, StreamExt};
-use tonic::{Request, Response, Status, metadata::MetadataMap};
+use tonic::{Request, Response, Status};
 use whispers_proto::{
     google::longrunning::Operation,
     stt::{self, speech_server::Speech},
@@ -86,15 +86,8 @@ pub fn validate_config(
     }
 }
 
-fn continuity<T>(response: &mut Response<T>, metadata: &MetadataMap) {
-    for key in ["traceparent", "tracestate"] {
-        if let Some(value) = metadata
-            .get(key)
-            .filter(|v| v.as_encoded_bytes().len() <= 512)
-        {
-            response.metadata_mut().insert(key, value.clone());
-        }
-    }
+fn continuity<T>(response: &mut Response<T>) {
+    whispers_observability::inject_context(response.metadata_mut());
 }
 
 #[tonic::async_trait]
@@ -108,12 +101,12 @@ impl Speech for Grpc {
             .get::<crate::runtime::Admission>()
             .cloned()
             .ok_or_else(|| Status::internal("HTTP admission missing"))?;
-        let metadata = request.metadata().clone();
         let request = request.into_inner();
         validate_config(request.config.as_ref(), &self.app.config.model_id)?;
         if request.config_mask.is_some() {
             return Err(Status::invalid_argument("config_mask unsupported"));
         }
+        admission.rpc.stage("input");
         let Some(stt::recognize_request::AudioSource::Content(audio)) = request.audio_source else {
             return Err(Status::invalid_argument(
                 "inline audio content required; URI fetch unsupported",
@@ -127,13 +120,14 @@ impl Speech for Grpc {
         if audio.len() > self.app.config.max_audio_bytes() {
             return Err(Status::resource_exhausted("audio duration limit exceeded"));
         }
-        let mut output = self.app.start(
+        let mut output = self.app.start_observed(
             Box::pin(futures_util::stream::once(async { Ok(audio) })),
             admission
                 .end
                 .saturating_duration_since(tokio::time::Instant::now()),
             false,
             admission.permit,
+            admission.rpc,
         );
         let (text, _) = output
             .recv()
@@ -149,7 +143,7 @@ impl Speech for Grpc {
             }],
             ..Default::default()
         });
-        continuity(&mut response, &metadata);
+        continuity(&mut response);
         Ok(response)
     }
 
@@ -165,12 +159,13 @@ impl Speech for Grpc {
             .get::<crate::runtime::Admission>()
             .cloned()
             .ok_or_else(|| Status::internal("HTTP admission missing"))?;
-        let metadata = request.metadata().clone();
         let mut input = request.into_inner();
+        admission.rpc.stage("input");
         let first = tokio::select! {
             result = tokio::time::timeout_at(admission.end, input.message()) => result.map_err(|_| Status::deadline_exceeded("initial config deadline exceeded"))??,
             _ = self.app.shutdown.cancelled() => return Err(Status::unavailable("server shutting down")),
         }.ok_or_else(|| Status::invalid_argument("first config required"))?;
+        admission.rpc.stage("config");
         let Some(stt::streaming_recognize_request::StreamingRequest::StreamingConfig(config)) =
             first.streaming_request
         else {
@@ -231,24 +226,26 @@ impl Speech for Grpc {
         let stream: Pin<
             Box<dyn Stream<Item = Result<stt::StreamingRecognizeResponse, Status>> + Send>,
         > = if diarization.is_some() {
-            let output = self.app.start_diarization(
+            let output = self.app.start_diarization_observed(
                 Box::pin(input),
                 timeout,
                 features.interim_results,
                 admission.permit,
+                admission.rpc,
             );
             Box::pin(
                 tokio_stream::wrappers::ReceiverStream::new(output)
                     .map(|result| result.map(|r| r.response()).map_err(Status::from)),
             )
         } else {
-            let output = self.app.start(
+            let output = self.app.start_observed(
                 Box::pin(input),
                 admission
                     .end
                     .saturating_duration_since(tokio::time::Instant::now()),
                 features.interim_results,
                 admission.permit,
+                admission.rpc,
             );
             let stream = tokio_stream::wrappers::ReceiverStream::new(output).map(|result| {
                 result.map_err(Status::from).map(|(text, is_final)| {
@@ -268,7 +265,7 @@ impl Speech for Grpc {
             Box::pin(stream)
         };
         let mut response = Response::new(stream);
-        continuity(&mut response, &metadata);
+        continuity(&mut response);
         Ok(response)
     }
 

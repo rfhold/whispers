@@ -34,12 +34,19 @@ struct Fake {
     block_after_first: bool,
     huge: bool,
     cancellations: AtomicUsize,
+    begin_started: Notify,
+    unavailable: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl Inference for Fake {
+    fn available(&self) -> bool {
+        !self.unavailable.load(Ordering::Acquire)
+    }
+
     async fn begin(&self) -> Result<(), Error> {
         self.frames.lock().await.clear();
+        self.begin_started.notify_one();
         Ok(())
     }
     async fn frame(&self, pcm: Vec<f32>) -> Result<Vec<String>, Error> {
@@ -80,7 +87,7 @@ impl Inference for Fake {
             })
             .collect())
     }
-    async fn release(&self, cancel: bool) {
+    async fn release(&self, cancel: bool) -> Result<(), Error> {
         if cancel {
             self.cancellations.fetch_add(1, Ordering::SeqCst);
         }
@@ -89,6 +96,7 @@ impl Inference for Fake {
             self.finish_cancel.notified().await;
         }
         self.releases.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -323,6 +331,10 @@ async fn raw_status(response: h2::client::ResponseFuture) -> Code {
     tokio::time::timeout(Duration::from_secs(3), async {
         let response = response.await.unwrap();
         if let Some(status) = tonic::Status::from_header_map(response.headers()) {
+            assert!(
+                response.body().is_end_stream(),
+                "grpc-status on nonterminal HEADERS"
+            );
             return status.code();
         }
         let mut body = response.into_body();
@@ -349,6 +361,42 @@ async fn wait_busy(h: &Harness) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn raw_terminal_validation_malformed_unimplemented_and_unavailable() {
+    let h = Harness::new(false).await;
+    let socket = tokio::net::TcpStream::connect(h.app.config.listen)
+        .await
+        .unwrap();
+    let (mut raw, connection) = h2::client::handshake(socket).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    for (payload, expected) in [
+        (
+            wire_frame(stt::RecognizeRequest::default()),
+            Code::InvalidArgument,
+        ),
+        (vec![0, 0, 0, 0, 1, 255], Code::Internal),
+    ] {
+        let (response, mut upload) = raw
+            .send_request(raw_request(&h, "Recognize", "1S"), false)
+            .unwrap();
+        upload.send_data(payload.into(), true).unwrap();
+        assert_eq!(raw_status(response).await, expected);
+    }
+    let (response, _) = raw
+        .send_request(raw_request(&h, "Unknown", "1S"), true)
+        .unwrap();
+    assert_eq!(raw_status(response).await, Code::Unimplemented);
+    h.engine.unavailable.store(true, Ordering::Release);
+    let (response, _) = raw
+        .send_request(raw_request(&h, "Recognize", "1S"), true)
+        .unwrap();
+    assert_eq!(raw_status(response).await, Code::Unavailable);
+    driver.abort();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -670,7 +718,8 @@ async fn real_wire_unary_and_halfclose_preserve_final_drain_without_model_downlo
             .unwrap(),
     );
     let response = h.client.streaming_recognize(request).await.unwrap();
-    assert!(response.metadata().contains_key("traceparent"));
+    // No subscriber is installed here; untrusted request context is never echoed.
+    assert!(!response.metadata().contains_key("tracestate"));
     let mut stream = response.into_inner();
     let mut results = vec![];
     while let Some(message) = stream.message().await.unwrap() {
@@ -827,6 +876,7 @@ async fn response_cancellation_stops_worker_before_readmission() {
         false,
         permit,
     );
+    h.engine.begin_started.notified().await;
     drop(output);
     h.engine.cancel_started.notified().await;
     assert_eq!(
@@ -928,5 +978,35 @@ async fn real_wire_admission_and_client_timeout() {
         Code::DeadlineExceeded | Code::Cancelled
     ));
     h.engine.cancel_started.notified().await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn held_open_wire_stream_emits_interim_before_halfclose() {
+    let mut h = Harness::new(false).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(initial()).await.unwrap();
+    tx.send(audio(vec![0; 3840])).await.unwrap();
+    let mut output = h
+        .client
+        .streaming_recognize(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(1), output.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!first.results[0].is_final);
+    assert_eq!(first.results[0].alternatives[0].transcript, "test");
+    assert_eq!(h.engine.frames.lock().await.len(), 1);
+    drop(tx);
+    let mut final_seen = false;
+    while let Some(message) = output.message().await.unwrap() {
+        final_seen |= message.results.iter().any(|result| result.is_final);
+    }
+    assert!(final_seen);
+    assert_eq!(h.engine.frames.lock().await.len(), 1 + DRAIN_FRAMES);
     h.close().await;
 }

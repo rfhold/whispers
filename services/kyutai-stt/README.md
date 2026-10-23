@@ -6,9 +6,26 @@ The root workspace's `kyutai-stt-server` package serves Google Speech v2 `Recogn
 
 Requests must select `kyutai-stt-2.6b-en` and supply raw little-endian signed PCM16, mono, 24 kHz. Unary recognition accepts inline content only. Streaming starts with a configuration message, then audio messages of at most 15,360 bytes. Language codes may be empty, `en`, or `en-US`. Unsupported formats and options are rejected; other RPCs remain `UNIMPLEMENTED`. Interim results are cumulative hypotheses, not append-only fragments. Timestamps and confidence scores are absent.
 
-The adapter uses upstream `moshi::asr::State::step_pcm`, native float32, 1,920-sample frames, and 66 silence frames for final drain. Defaults allow 60 seconds of audio, a 300-second whole-request deadline, eight application and eight HTTP slots, one inference session, and 64 KiB transcript output. Header admission and HTTP/2 capacity remain bounded. Deadlines include request headers and the complete response body; errors use gRPC status/trailers. Cancellation or worker failure kills and reaps the process before readmission. Transport shutdown is bounded to five seconds. Health becomes ready only after model verification, loading, and two warmup frames.
+The adapter uses upstream `moshi::asr::State::step_pcm`, native float32, 1,920-sample frames, and 66 silence frames for successful final drain. Defaults allow 60 seconds of audio, a 300-second whole-request deadline, and 64 KiB transcript output. Application response channels have capacity eight; the native backend admits at most two HTTP calls. One call holds the actual inference lease; at most one other call waits for that lease. This bounded handoff is not a second inference session. Its wait consumes the original deadline; cancellation, expiry, or shutdown prevents inference. Full HTTP admission returns `RESOURCE_EXHAUSTED` (code 8), including calls from direct clients or other router processes.
+
+One dedicated thread owns the native model inside this separate STT service process. It verifies, loads, and warms the model once per process with two warmup frames before health reports `SERVING`. Typed, generation-scoped commands and individual reply channels separate sessions. Ordinary cancellation finishes any active synchronous frame, discards unwanted output, and awaits device synchronization, state reset, and a second synchronization. It skips the successful EOF silence drain and never reloads the model. The next session starts only after reset acknowledgement. Cancellation latency includes that active frame and safe device boundary; no subsecond bound applies.
+
+Ordinary busy and reset states keep health `SERVING`. Native frame, reset, synchronization, owner-thread, or acknowledgement failure permanently fences the engine and triggers whole-service shutdown. Cleanup acknowledgement has a five-second bound; fatal shutdown uses the service's five-second shutdown bound. No internal restart or retry repairs a failed engine; Kubernetes owns replacement in deployment. The initial `startup_timeout_seconds` limit remains unchanged.
+
+Header admission and HTTP/2 capacity remain bounded. Deadlines include request headers through final response DATA credit and terminal status. The shared [transport crate](../../crates/whispers-transport/) preserves terminal HEADERS with END_STREAM or genuine gRPC trailers. Plain streams use bounded buffers, not a complete-recording buffer; only explicit diarization uses the private disk spool below. Interim results remain incremental; final success follows safe engine cleanup acknowledgement.
 
 The crate retains its narrowly scoped `unsafe_op_in_unsafe_fn = deny` policy for checksum-verified, immutable safetensors mmap. Other workspace crates retain `unsafe_code = forbid`.
+
+## Telemetry
+
+The shared [telemetry contract](../../docs/telemetry.md) covers optional OTLP traces, metrics, and correlated JSON logs.
+This adapter uses `service.namespace=whispers`, `service.name=kyutai-stt`, and the configured deployment environment.
+Only W3C version-00 `traceparent` propagates; authorization, baggage, and `tracestate` do not.
+RPC, inference session, and cleanup spans exclude audio, transcripts, arbitrary metadata, and raw native or child errors.
+Native startup accepts `MIMI_VERBOSE` only when absent, empty, or `0`.
+Other values fail before model access to prevent speech-derived token logs.
+These spans describe adapter and native-owner boundaries, not Candle model layers or GPU kernels.
+Without exporter endpoints, JSON logs remain local; this backend exposes no metrics scrape endpoint.
 
 ## Build and prepare
 
@@ -123,4 +140,4 @@ The optional `cuda` Cargo feature and `docker/kyutai-stt/Dockerfile.cuda` select
 
 ## Checks without weights
 
-Use the root workspace format, check, Clippy, and test commands in `CONTRIBUTING.md`. The imported startup, lifecycle, admission, deadline, wire, device-validation, and fake-process tests require no weights or downloads. Real inference and GPU validation require separately prepared artifacts and suitable hardware.
+Use the root workspace format, check, Clippy, and test commands in [CONTRIBUTING.md](../../CONTRIBUTING.md#validate). Native compilation requires no weights. Startup, owner-thread, lifecycle, admission, deadline, wire, device-validation, and mock-child tests require no weights or model downloads. These checks prove local control-flow contracts, not actual device reset equivalence, memory stability, cancellation latency, or hard-hang recovery. Real inference and GPU validation require separate approval, prepared artifacts, suitable hardware, and the [release-candidate acceptance checks](../../docs/deployment.md#stt-release-candidate-acceptance).

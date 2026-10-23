@@ -1,27 +1,16 @@
-use std::{
-    io::{BufRead, Read, Write},
-    path::Path,
-};
+use std::path::Path;
 
+use super::owner::Backend;
+use crate::{model, ports::FRAME_SAMPLES};
 use anyhow::{Context, Result};
 use candle::{DType, Tensor};
 use candle_nn::VarBuilder;
 
-use crate::{model, ports::FRAME_SAMPLES};
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub enum Command {
-    Begin,
-    Frame(Vec<f32>),
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub enum Reply {
-    Ready,
-    Words(Vec<crate::ports::Event>),
-}
-
-pub fn run(dir: &Path, selection: crate::config::Device) -> Result<()> {
+pub(super) fn load(dir: &Path, selection: crate::config::Device) -> Result<Box<dyn Backend>> {
+    anyhow::ensure!(
+        !moshi::lm::VERBOSE.with(|verbose| *verbose),
+        "native verbose output is forbidden"
+    );
     selection.validate()?;
     model::verify(dir)?;
     let device = selection.open()?;
@@ -49,18 +38,39 @@ pub fn run(dir: &Path, selection: crate::config::Device) -> Result<()> {
     let mimi = moshi::mimi::Mimi::new(mimi_cfg, vb)?;
     let tokenizer =
         sentencepiece::SentencePieceProcessor::open(dir.join("tokenizer_en_audio_4000.model"))?;
-    let mut state = moshi::asr::State::new(1, 32, 0.0, mimi, lm)?;
-    let step = |state: &mut moshi::asr::State, pcm: Vec<f32>| -> Result<Vec<crate::ports::Event>> {
+    let state = moshi::asr::State::new(1, 32, 0.0, mimi, lm)?;
+    let mut native = Native {
+        state,
+        device,
+        tokenizer,
+        conditions,
+    };
+    for _ in 0..2 {
+        native.step(vec![0.; FRAME_SAMPLES])?;
+    }
+    native.reset()?;
+    Ok(Box::new(native))
+}
+
+struct Native {
+    state: moshi::asr::State,
+    device: candle::Device,
+    tokenizer: sentencepiece::SentencePieceProcessor,
+    conditions: Option<moshi::conditioner::Condition>,
+}
+
+impl super::owner::Backend for Native {
+    fn step(&mut self, pcm: Vec<f32>) -> Result<Vec<crate::ports::Event>> {
         anyhow::ensure!(pcm.len() == FRAME_SAMPLES, "invalid native PCM frame");
-        let pcm = Tensor::from_vec(pcm, (1, 1, FRAME_SAMPLES), &device)?;
-        state
-            .step_pcm(pcm, conditions.as_ref(), &().into(), |_, _, _| ())?
+        let pcm = Tensor::from_vec(pcm, (1, 1, FRAME_SAMPLES), &self.device)?;
+        self.state
+            .step_pcm(pcm, self.conditions.as_ref(), &().into(), |_, _, _| ())?
             .into_iter()
             .filter_map(|msg| match msg {
                 moshi::asr::AsrMsg::Word {
                     tokens, start_time, ..
                 } => Some(
-                    tokenizer
+                    self.tokenizer
                         .decode_piece_ids(&tokens)
                         .context("decode text tokens")
                         .map(|text| crate::ports::Event::Word {
@@ -75,44 +85,90 @@ pub fn run(dir: &Path, selection: crate::config::Device) -> Result<()> {
                 _ => None,
             })
             .collect()
-    };
-    for _ in 0..2 {
-        step(&mut state, vec![0.; FRAME_SAMPLES])?;
     }
-    let mut output = std::io::stdout().lock();
-    send(&mut output, &Reply::Ready)?;
-    let mut input = std::io::stdin().lock();
-    loop {
-        let mut line = Vec::new();
-        let count = input.by_ref().take(131_073).read_until(b'\n', &mut line)?;
-        if count == 0 {
-            break;
-        }
-        anyhow::ensure!(
-            count <= 131_072 && line.last() == Some(&b'\n'),
-            "oversized worker command"
-        );
-        let reply = match serde_json::from_slice::<Command>(&line)? {
-            Command::Begin => {
-                state.reset()?;
-                Reply::Words(vec![])
-            }
-            Command::Frame(pcm) => Reply::Words(step(&mut state, pcm)?),
-        };
-        send(&mut output, &reply)?;
-    }
-    Ok(())
-}
 
-fn send(output: &mut impl Write, reply: &Reply) -> Result<()> {
-    serde_json::to_writer(&mut *output, reply)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
+    fn reset(&mut self) -> Result<()> {
+        self.device.synchronize()?;
+        self.state.reset()?;
+        self.device.synchronize()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_privacy_guard_subprocess_probe() {
+        let Ok(expected) = std::env::var("WHISPERS_TEST_NATIVE_PRIVACY_EXPECTATION") else {
+            return;
+        };
+        let error = std::thread::spawn(|| {
+            super::load(
+                std::path::Path::new("/nonexistent-kyutai-stt-privacy-models"),
+                crate::config::Device::Cpu,
+            )
+            .err()
+            .expect("startup must reject unavailable models")
+            .to_string()
+        })
+        .join()
+        .unwrap();
+        match expected.as_str() {
+            "privacy" => assert_eq!(error, "native verbose output is forbidden"),
+            "validation" => assert!(error.contains("missing model artifact"), "{error}"),
+            _ => panic!("invalid privacy test expectation"),
+        }
+    }
+
+    #[test]
+    fn verbose_environment_privacy_guard_precedes_model_access_in_isolated_processes() {
+        for value in [
+            Some("1"),
+            Some("true"),
+            Some("false"),
+            Some("00"),
+            Some(" "),
+            None,
+            Some(""),
+            Some("0"),
+        ] {
+            let reject = value.is_some_and(|value| !value.is_empty() && value != "0");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "adapters::native::tests::native_privacy_guard_subprocess_probe",
+                    "--nocapture",
+                ])
+                .env(
+                    "WHISPERS_TEST_NATIVE_PRIVACY_EXPECTATION",
+                    if reject { "privacy" } else { "validation" },
+                )
+                .env_remove("MIMI_VERBOSE");
+            if let Some(value) = value {
+                command.env("MIMI_VERBOSE", value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("1 passed; 0 failed"));
+            for forbidden in [
+                "logits",
+                "audio_ids",
+                "text_token",
+                "native verbose output",
+                "missing model artifact",
+            ] {
+                assert!(!stdout.contains(forbidden));
+            }
+        }
+    }
+
     #[test]
     fn upstream_kv_cache_rolls_beyond_model_sequence_length_without_reset() {
         let cfg: moshi::lm::Config = toml::from_str(include_str!(

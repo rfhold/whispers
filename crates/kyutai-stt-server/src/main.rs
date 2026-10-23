@@ -2,9 +2,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
 use kyutai_stt_server::{
-    adapters::{grpc::Grpc, native, process::ProcessInference},
+    adapters::{grpc::Grpc, owner::NativeInference},
     application::Application,
-    config::{Config, Device},
+    config::Config,
     model,
     ports::Inference,
 };
@@ -31,24 +31,22 @@ enum Command {
         #[arg(long)]
         model_dir: PathBuf,
     },
-    #[command(hide = true)]
-    Worker {
-        #[arg(long)]
-        model_dir: PathBuf,
-        #[arg(long, default_value = "cpu")]
-        device: Device,
-    },
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if let Some(Command::Worker { model_dir, device }) = &cli.command {
-        return native::run(model_dir, *device);
-    }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let _observability = if cli.command.is_none() {
+        Some(
+            whispers_observability::init(
+                "kyutai-stt",
+                env!("CARGO_PKG_VERSION"),
+                &["kyutai_stt_server"],
+            )
+            .map_err(anyhow::Error::from_boxed)?,
+        )
+    } else {
+        None
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -79,7 +77,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Some(Command::PrepareModel { model_dir }) => model::prepare(&model_dir).await,
-        Some(Command::Worker { .. }) => unreachable!(),
         None => {
             let config = Config::read(&cli.config)?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
@@ -101,25 +98,19 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 signal.cancel();
             });
             let inference = Arc::new(
-                ProcessInference::load(
+                NativeInference::load(
                     &config.model_dir,
                     config.device,
                     Duration::from_secs(config.startup_timeout_seconds),
-                    health.clone(),
                     shutdown.clone(),
                 )
                 .await?,
             );
             if shutdown.is_cancelled() {
-                inference.release(true).await;
                 return Ok(());
             }
             let mut app = Application::new(config.clone(), inference.clone());
             app.shutdown = shutdown.clone();
-            let supervisor = inference.clone();
-            let monitor = tokio::spawn(async move {
-                supervisor.monitor().await;
-            });
             health.set_serving::<SpeechServer<Grpc>>().await;
             health
                 .set_service_status("", tonic_health::ServingStatus::Serving)
@@ -131,17 +122,30 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .max_encoding_message_size(4_194_304);
             tracing::info!(address = %config.listen, device = %config.device, "model ready; native gRPC listener starts");
             let services = tonic::service::Routes::new(health_service).add_service(service);
-            let result = kyutai_stt_server::runtime::serve(listener, app, services).await;
-            shutdown_deadline.cancel();
+            let serving = async {
+                let result = kyutai_stt_server::runtime::serve(listener, app, services).await;
+                shutdown_deadline.cancel();
+                tasks.close();
+                tasks.wait().await;
+                result
+            };
+            tokio::pin!(serving);
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    tokio::time::timeout(Duration::from_secs(5), &mut serving).await
+                        .map_err(|_| anyhow::anyhow!("STT shutdown timed out"))??;
+                }
+                result = &mut serving => { result?; }
+            }
             health.set_not_serving::<SpeechServer<Grpc>>().await;
             health
                 .set_service_status("", tonic_health::ServingStatus::NotServing)
                 .await;
-            let _ = monitor.await;
-            tasks.close();
-            tasks.wait().await;
-            inference.release(true).await;
-            result?;
+            anyhow::ensure!(
+                inference.available(),
+                "native engine failed; restart service"
+            );
             Ok(())
         }
     }

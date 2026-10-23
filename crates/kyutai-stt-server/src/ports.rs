@@ -60,7 +60,7 @@ pub const FRAME_SAMPLES: usize = 1920;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 pub const DRAIN_FRAMES: usize = 66;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub enum Event {
     Word {
         text: String,
@@ -74,10 +74,16 @@ pub enum Event {
 
 #[async_trait::async_trait]
 pub trait Inference: Send + Sync {
+    fn http_capacity(&self) -> usize {
+        1
+    }
+    fn available(&self) -> bool {
+        true
+    }
     async fn begin(&self) -> Result<(), Error>;
     async fn frame(&self, pcm: Vec<f32>) -> Result<Vec<String>, Error>;
     async fn events(&self, _pcm: Vec<f32>) -> Result<Vec<Event>, Error> {
         Err(Error::internal("timed recognition events unsupported"))
     }
-    async fn release(&self, cancel: bool);
+    async fn release(&self, cancel: bool) -> Result<(), Error>;
 }

@@ -44,11 +44,12 @@ impl Inference for Fake {
             vec![]
         })
     }
-    async fn release(&self, _: bool) {
+    async fn release(&self, _: bool) -> Result<(), Error> {
         self.release_started.notify_one();
         if self.block_release {
             self.release_continue.notified().await;
         }
+        Ok(())
     }
 }
 struct Excess {
@@ -80,7 +81,9 @@ impl Inference for Excess {
             _ => unreachable!(),
         })
     }
-    async fn release(&self, _: bool) {}
+    async fn release(&self, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 fn app(storage: &Storage, fake: Arc<dyn Inference>) -> Application {
