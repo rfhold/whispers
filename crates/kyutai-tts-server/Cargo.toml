@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+whispers-transport.workspace = true
+whispers-observability.workspace = true
+opentelemetry.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 whispers-proto = { path = "../whispers-proto" }
 tonic.workspace = true
 tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "io-util"] }
@@ -24,6 +30,7 @@ h2 = "0.4"
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 prost.workspace = true
 
 [lints]

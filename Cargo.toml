@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/whispers-proto", "crates/whispers-server", "crates/kyutai-stt-server", "crates/kyutai-tts-server"]
+members = ["crates/whispers-transport", "crates/whispers-observability", "crates/whispers-proto", "crates/whispers-server", "crates/kyutai-stt-server", "crates/kyutai-tts-server"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,15 @@ rust-version = "1.96.0"
 version = "0.1.0"
 
 [workspace.dependencies]
+whispers-transport = { path = "crates/whispers-transport" }
+whispers-observability = { path = "crates/whispers-observability" }
+opentelemetry = "=0.32.0"
+opentelemetry_sdk = "=0.32.1"
+opentelemetry-otlp = { version = "=0.32.0", default-features = false, features = ["http-proto", "metrics", "logs", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
+opentelemetry-appender-tracing = { version = "=0.32.0", default-features = false }
+tracing = "=0.1.44"
+tracing-opentelemetry = "=0.33.0"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json"] }
 prost = "=0.14.1"
 prost-types = "=0.14.1"
 tonic = { version = "=0.14.2", default-features = false, features = ["codegen", "router", "transport"] }

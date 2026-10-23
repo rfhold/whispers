@@ -1,0 +1,19 @@
+[package]
+name = "whispers-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+h2 = "0.4"
+http-body = "1"
+http-body-util = "0.1"
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
