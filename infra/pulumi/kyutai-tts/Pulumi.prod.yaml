@@ -1,7 +1,7 @@
 config:
   kubernetes:context: pantheon
   kyutai-tts:namespace: whispers
-  kyutai-tts:image: cr.holdenitdown.net/rfhold/kyutai-tts@sha256:2c0419ac08af1b9cb7ba844f92b02dafd963ed34816964763bf03ae81c65a963
+  kyutai-tts:image: cr.holdenitdown.net/rfhold/kyutai-tts@sha256:3720eff577eea69789a943084da5934c0fdca04c97231471ef0eea780a9227dd
   kyutai-tts:phase: serve
   kyutai-tts:artifactSet: initial
   kyutai-tts:storage: 20Gi
