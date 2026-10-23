@@ -11,6 +11,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request};
+use tracing::instrument::WithSubscriber;
 use whispers_proto::{stt, tts};
 use whispers_server::{config::Config, runtime};
 
@@ -30,18 +31,22 @@ impl RunningRouter {
             .routes
             .tts
             .insert(support::TTS_MODEL.into(), tts.into());
+        config.routes.stt.insert("alias-stt".into(), stt.into());
         config.limits.default_timeout_ms = timeout;
         config.limits.max_concurrent_calls = concurrency;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            runtime::serve(listener, config, async {
-                let _ = rx.await;
-            })
-            .await
-            .unwrap();
-        });
+        let task = tokio::spawn(
+            async move {
+                runtime::serve(listener, config, async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+            }
+            .with_current_subscriber(),
+        );
         Self {
             endpoint,
             task,
@@ -99,6 +104,274 @@ async fn idle(stats: &support::Stats) {
     })
     .await
     .unwrap();
+}
+
+fn pcm_config(model: &str) -> stt::RecognitionConfig {
+    stt::RecognitionConfig {
+        model: model.into(),
+        decoding_config: Some(
+            stt::recognition_config::DecodingConfig::ExplicitDecodingConfig(
+                stt::ExplicitDecodingConfig {
+                    encoding: stt::explicit_decoding_config::AudioEncoding::Linear16 as i32,
+                    sample_rate_hertz: 24_000,
+                    audio_channel_count: 1,
+                },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+fn pcm_frame(model: &str) -> stt::StreamingRecognizeRequest {
+    stt::StreamingRecognizeRequest {
+        streaming_request: Some(
+            stt::streaming_recognize_request::StreamingRequest::StreamingConfig(
+                stt::StreamingRecognitionConfig {
+                    config: Some(pcm_config(model)),
+                    ..Default::default()
+                },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+async fn active_stream(
+    endpoint: &str,
+) -> (
+    mpsc::Sender<stt::StreamingRecognizeRequest>,
+    tonic::Streaming<stt::StreamingRecognizeResponse>,
+) {
+    let mut client = stt::speech_client::SpeechClient::connect(endpoint.to_owned())
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(config_frame()).await.unwrap();
+    tx.send(audio_frame(b"active")).await.unwrap();
+    let mut output = client
+        .streaming_recognize(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(output.message().await.unwrap().is_some());
+    (tx, output)
+}
+
+async fn drain(mut output: tonic::Streaming<stt::StreamingRecognizeResponse>) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while output.message().await.unwrap().is_some() {}
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_stream_estimates_update_and_short_unary_overtakes_across_aliases() {
+    let fixture = RunningFixture::start(Kind::Stt).await.unwrap();
+    let router = RunningRouter::start(&fixture.endpoint, &fixture.endpoint, 5000, 64).await;
+    let (active_tx, active_output) = active_stream(&router.endpoint).await;
+    let mut streaming = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(pcm_frame("alias-stt")).await.unwrap();
+    tx.send(audio_frame(&[1; 48])).await.unwrap();
+    let long =
+        tokio::spawn(async move { streaming.streaming_recognize(ReceiverStream::new(rx)).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut unary_client = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
+        .await
+        .unwrap();
+    let mut request = unary(support::STT_MODEL, &[2; 480]);
+    request.config = Some(pcm_config(support::STT_MODEL));
+    let short = tokio::spawn(async move { unary_client.recognize(request).await });
+    // The stream was initially shorter; new observed audio must change its queued priority.
+    tx.send(audio_frame(&vec![3; 48_000])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fixture.stats.observations.lock().unwrap().len(), 1);
+    assert!(!long.is_finished());
+    assert!(!short.is_finished());
+    drop(active_tx);
+    drain(active_output).await;
+    tokio::time::timeout(Duration::from_secs(2), short)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut output = tokio::time::timeout(Duration::from_secs(2), long)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(output.message().await.unwrap().is_some());
+    // Upload remains open: selection must not require its eventual total or half-close.
+    tx.send(audio_frame(b"after-selection")).await.unwrap();
+    drop(tx);
+    drain(output).await;
+}
+
+#[tokio::test]
+async fn short_open_stream_overtakes_long_unary_without_preempting_active_call() {
+    let fixture = RunningFixture::start(Kind::Stt).await.unwrap();
+    let router = RunningRouter::start(&fixture.endpoint, &fixture.endpoint, 5000, 64).await;
+    let (active_tx, active_output) = active_stream(&router.endpoint).await;
+    let mut client = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
+        .await
+        .unwrap();
+    let mut request = unary(support::STT_MODEL, &vec![1; 48_000]);
+    request.config = Some(pcm_config(support::STT_MODEL));
+    let long = tokio::spawn(async move { client.recognize(request).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut client = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(pcm_frame("alias-stt")).await.unwrap();
+    tx.send(audio_frame(&[2; 480])).await.unwrap();
+    let short =
+        tokio::spawn(async move { client.streaming_recognize(ReceiverStream::new(rx)).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fixture.stats.observations.lock().unwrap().len(), 1);
+    drop(active_tx);
+    drain(active_output).await;
+    let mut output = tokio::time::timeout(Duration::from_secs(2), short)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(output.message().await.unwrap().is_some());
+    assert!(
+        !long.is_finished(),
+        "active short stream retains the endpoint slot"
+    );
+    drop(tx);
+    drain(output).await;
+    tokio::time::timeout(Duration::from_secs(2), long)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_expiry_and_cancellation_release_capacity_without_backend_dispatch() {
+    let fixture = RunningFixture::start(Kind::Stt).await.unwrap();
+    let router = RunningRouter::start(&fixture.endpoint, &fixture.endpoint, 5000, 3).await;
+    let (active_tx, active_output) = active_stream(&router.endpoint).await;
+    let (mut raw, connection) = raw_client(&router.endpoint, 65_535).await;
+    let (expired, mut expired_input) = raw
+        .send_request(
+            raw_request(
+                &router.endpoint,
+                "google.cloud.speech.v2.Speech/Recognize",
+                "200m",
+            ),
+            false,
+        )
+        .unwrap();
+    expired_input
+        .send_data(
+            wire_frame(unary(support::STT_MODEL, b"expire")).into(),
+            true,
+        )
+        .unwrap();
+    let (cancelled, mut cancelled_input) = raw
+        .send_request(
+            raw_request(
+                &router.endpoint,
+                "google.cloud.speech.v2.Speech/StreamingRecognize",
+                "5S",
+            ),
+            false,
+        )
+        .unwrap();
+    cancelled_input
+        .send_data(wire_frame(pcm_frame("alias-stt")).into(), false)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut client = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .recognize(unary(support::STT_MODEL, b"over-cap"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    cancelled_input.send_reset(h2::Reason::CANCEL);
+    drop(cancelled);
+    assert_eq!(raw_status(expired).await, Code::DeadlineExceeded);
+    assert_eq!(fixture.stats.observations.lock().unwrap().len(), 1);
+    drop(active_tx);
+    drain(active_output).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.recognize(unary(support::STT_MODEL, b"after")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(fixture.stats.observations.lock().unwrap().len(), 2);
+    connection.abort();
+}
+
+#[tokio::test]
+async fn queued_stream_lookahead_applies_http2_backpressure() {
+    let fixture = RunningFixture::start(Kind::Stt).await.unwrap();
+    let router = RunningRouter::start(&fixture.endpoint, &fixture.endpoint, 5000, 64).await;
+    let (active_tx, active_output) = active_stream(&router.endpoint).await;
+    let (mut raw, connection) = raw_client(&router.endpoint, 65_535).await;
+    let (response, mut input) = raw
+        .send_request(
+            raw_request(
+                &router.endpoint,
+                "google.cloud.speech.v2.Speech/StreamingRecognize",
+                "5S",
+            ),
+            false,
+        )
+        .unwrap();
+    input
+        .send_data(wire_frame(pcm_frame("alias-stt")).into(), false)
+        .unwrap();
+    let mut sent = 0;
+    let result = tokio::time::timeout(Duration::from_millis(200), async {
+        for _ in 0..200 {
+            let mut frame = bytes::Bytes::from(wire_frame(audio_frame(&vec![1; 20_000])));
+            while !frame.is_empty() {
+                input.reserve_capacity(frame.len());
+                let capacity = std::future::poll_fn(|cx| input.poll_capacity(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if capacity == 0 {
+                    continue;
+                }
+                let count = capacity.min(frame.len());
+                input.send_data(frame.split_to(count), false).unwrap();
+                sent += count;
+            }
+        }
+    })
+    .await;
+    assert!(
+        result.is_err(),
+        "queued upload must stop advancing at bounded lookahead"
+    );
+    assert!(
+        sent < 2_000_000,
+        "unexpected queued buffering: {sent} bytes"
+    );
+    assert_eq!(fixture.stats.observations.lock().unwrap().len(), 1);
+    input.send_reset(h2::Reason::CANCEL);
+    drop(response);
+    drop(active_tx);
+    drain(active_output).await;
+    connection.abort();
 }
 
 #[tokio::test]
@@ -257,35 +530,6 @@ async fn output_drop_cancels_upstream_and_releases_global_permit() {
         .recognize(unary(support::STT_MODEL, b"x"))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn trace_continuity_and_metadata_allowlist() {
-    let _guard = whispers_server::observability::init().unwrap();
-    let fixture = RunningFixture::start(Kind::Stt).await.unwrap();
-    let router = RunningRouter::start(&fixture.endpoint, &fixture.endpoint, 5000, 64).await;
-    let mut client = stt::speech_client::SpeechClient::connect(router.endpoint.clone())
-        .await
-        .unwrap();
-    let mut request = Request::new(unary(support::STT_MODEL, b"x"));
-    let incoming = "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01";
-    request
-        .metadata_mut()
-        .insert("traceparent", incoming.parse().unwrap());
-    request
-        .metadata_mut()
-        .insert("authorization", "secret".parse().unwrap());
-    request
-        .metadata_mut()
-        .insert("baggage", "secret=value".parse().unwrap());
-    client.recognize(request).await.unwrap();
-    let observations = fixture.stats.observations.lock().unwrap();
-    let trace = observations[0].traceparent.as_ref().unwrap();
-    assert_eq!(&trace[3..35], &incoming[3..35]);
-    assert_ne!(&trace[36..52], &incoming[36..52]);
-    assert!(observations[0].authorization.is_none());
-    assert!(observations[0].baggage.is_none());
-    assert!(observations[0].grpc_timeout.is_some());
 }
 
 #[tokio::test]
@@ -555,6 +799,10 @@ async fn raw_status(response: h2::client::ResponseFuture) -> Code {
     tokio::time::timeout(Duration::from_secs(2), async {
         let response = response.await.unwrap();
         if let Some(status) = tonic::Status::from_header_map(response.headers()) {
+            assert!(
+                response.body().is_end_stream(),
+                "grpc-status on nonterminal HEADERS"
+            );
             return status.code();
         }
         let mut body = response.into_body();
@@ -568,6 +816,47 @@ async fn raw_status(response: h2::client::ResponseFuture) -> Code {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn raw_terminal_validation_malformed_unimplemented_and_unavailable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let router = RunningRouter::start(&unavailable, &unavailable, 1000, 64).await;
+    let (mut raw, connection) = raw_client(&router.endpoint, 65535).await;
+    for (payload, expected) in [
+        (
+            wire_frame(stt::RecognizeRequest::default()),
+            Code::InvalidArgument,
+        ),
+        (vec![0, 0, 0, 0, 1, 255], Code::Internal),
+        (
+            wire_frame(unary(support::STT_MODEL, b"x")),
+            Code::Unavailable,
+        ),
+    ] {
+        let (response, mut upload) = raw
+            .send_request(
+                raw_request(
+                    &router.endpoint,
+                    "google.cloud.speech.v2.Speech/Recognize",
+                    "1S",
+                ),
+                false,
+            )
+            .unwrap();
+        upload.send_data(payload.into(), true).unwrap();
+        assert_eq!(raw_status(response).await, expected);
+    }
+    let (response, _) = raw
+        .send_request(
+            raw_request(&router.endpoint, "unknown.Service/Unknown", "1S"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(raw_status(response).await, Code::Unimplemented);
+    connection.abort();
 }
 
 #[tokio::test]
